@@ -1,0 +1,1170 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from aiogram import Bot, F, Router
+from aiogram.filters import BaseFilter, Command
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+from config import Settings
+from db import Database
+from keyboards.admin_kb import (
+    admin_2fa_action_kb,
+    admin_account_detail_kb,
+    admin_accounts_list_kb,
+    admin_accounts_menu_kb,
+    admin_back_kb,
+    admin_menu_kb,
+    admin_plan_detail_kb,
+    admin_plans_kb,
+    admin_settings_kb,
+    admin_topup_action_kb,
+    admin_user_detail_kb,
+    skip_or_cancel_kb,
+)
+from keyboards.user_kb import BTN_ADMIN, cancel_inline_kb, totp_refresh_kb
+from states.forms import (
+    AdminAddAccountStates,
+    AdminAddPlanStates,
+    AdminBroadcastStates,
+    AdminBulkImportStates,
+    AdminEditAccountTotpStates,
+    AdminEditPlanStates,
+    AdminRejectTopUpStates,
+    AdminSettingStates,
+    AdminTwoFAReplyStates,
+    AdminUserSearchStates,
+)
+from utils import (
+    escape,
+    format_toman,
+    normalize_digits,
+    normalize_totp_secret,
+    parse_account_line,
+    parse_positive_int,
+    parse_signed_int,
+    user_display_html,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class IsAdminFilter(BaseFilter):
+    async def __call__(self, event: Message | CallbackQuery, settings: Settings) -> bool:
+        user = event.from_user
+        return bool(user and settings.is_admin(user.id))
+
+
+router = Router(name="admin")
+router.message.filter(IsAdminFilter())
+router.callback_query.filter(IsAdminFilter())
+
+
+def _setting_label(key: str) -> str:
+    labels = {
+        "card_number": "شماره کارت",
+        "card_holder": "نام صاحب کارت",
+        "min_topup": "حداقل مبلغ شارژ (تومان)",
+        "support_username": "آیدی پشتیبانی",
+        "welcome_message": "پیام خوش‌آمدگویی",
+        "rules_message": "متن قوانین و راهنما",
+    }
+    return labels.get(key, key)
+
+
+def _plan_field_label(field: str) -> str:
+    labels = {
+        "name": "نام پلن",
+        "price": "قیمت (تومان)",
+        "duration_days": "مدت اعتبار (روز)",
+        "max_2fa_requests": "سقف درخواست 2FA (۰ = نامحدود)",
+        "description": "توضیحات پلن",
+    }
+    return labels.get(field, field)
+
+
+async def _show_admin_menu(
+    target: Message | CallbackQuery, db: Database, *, edit: bool = False
+) -> None:
+    stats = await db.get_stats()
+    text = (
+        "🛠 <b>پنل مدیریت فروشگاه ویندسکرایب</b>\n\n"
+        f"👥 کاربران: <b>{stats['users_count']}</b> | "
+        f"📦 سفارش‌ها: <b>{stats['orders_count']}</b>\n"
+        f"🔑 اکانت‌های فعال: <b>{stats['active_accounts']}</b> (بدون محدودیت فروش)\n"
+        f"💳 شارژهای در انتظار: <b>{stats['pending_topups']}</b> | "
+        f"🔐 درخواست‌های 2FA: <b>{stats['pending_2fa']}</b>"
+    )
+    kb = admin_menu_kb(
+        pending_topups=stats["pending_topups"], pending_2fa=stats["pending_2fa"]
+    )
+    if isinstance(target, CallbackQuery):
+        if edit and target.message:
+            await target.message.edit_text(text, reply_markup=kb)
+        elif target.message:
+            await target.message.answer(text, reply_markup=kb)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+@router.message(Command("admin"))
+@router.message(F.text == BTN_ADMIN)
+async def cmd_admin(message: Message, state: FSMContext, db: Database) -> None:
+    await state.clear()
+    await _show_admin_menu(message, db, edit=False)
+
+
+@router.callback_query(F.data == "adm:menu")
+async def cb_admin_menu(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+    await state.clear()
+    await _show_admin_menu(callback, db, edit=True)
+
+
+# ---------- Stats ----------
+
+
+@router.callback_query(F.data == "adm:stats")
+async def cb_admin_stats(callback: CallbackQuery, db: Database) -> None:
+    stats = await db.get_stats()
+    plans = await db.list_plans(active_only=False)
+    lines = [
+        "📊 <b>آمار و گزارش کامل فروشگاه</b>\n",
+        f"👥 تعداد کل کاربران: <b>{stats['users_count']}</b>",
+        f"💰 مجموع موجودی کیف پول‌ها: <b>{format_toman(stats['total_balance'])}</b>",
+        f"📦 تعداد کل سفارش‌ها: <b>{stats['orders_count']}</b>",
+        f"💵 مجموع فروش: <b>{format_toman(stats['total_revenue'])}</b>",
+        f"🔑 اکانت‌های فعال در انبار مشترک: <b>{stats['active_accounts']}</b> از {stats['total_accounts']} (بدون محدودیت فروش)",
+        f"💳 شارژهای در انتظار بررسی: <b>{stats['pending_topups']}</b>",
+        f"🔐 درخواست‌های 2FA در انتظار: <b>{stats['pending_2fa']}</b>",
+    ]
+    if plans:
+        lines.append("\n📋 <b>آمار فروش به تفکیک پلن:</b>")
+        for p in plans:
+            state = "🟢" if p["is_active"] else "🔴"
+            lines.append(
+                f"{state} {escape(p['name'])}: <b>{p['sold_count']}</b> سفارش ثبت‌شده"
+            )
+    if callback.message:
+        await callback.message.edit_text("\n".join(lines), reply_markup=admin_back_kb())
+    await callback.answer()
+
+
+# ---------- Plans Management ----------
+
+
+@router.callback_query(F.data == "adm:plans")
+async def cb_admin_plans(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+    await state.clear()
+    plans = await db.list_plans(active_only=False)
+    text = (
+        "📋 <b>مدیریت پلن‌ها</b>\n\n"
+        "برای ویرایش یا حذف هر پلن روی آن بزنید یا پلن جدید بسازید:"
+    )
+    if callback.message:
+        await callback.message.edit_text(text, reply_markup=admin_plans_kb(plans))
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:plan:add")
+async def cb_admin_plan_add(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminAddPlanStates.waiting_name)
+    if callback.message:
+        await callback.message.edit_text(
+            "➕ <b>افزودن پلن جدید</b>\n\nنام پلن را ارسال کنید (مثلاً: <code>ویندسکرایب پرو ۱ ماهه</code>):",
+            reply_markup=cancel_inline_kb("adm:plans"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminAddPlanStates.waiting_name, F.text)
+async def msg_plan_name(message: Message, state: FSMContext) -> None:
+    name = (message.text or "").strip()
+    if not name:
+        await message.answer("⚠️ نام پلن نمی‌تواند خالی باشد.")
+        return
+    await state.update_data(name=name)
+    await state.set_state(AdminAddPlanStates.waiting_price)
+    await message.answer(
+        "💵 قیمت پلن را به <b>تومان</b> وارد کنید (مثلاً: <code>150000</code>):",
+        reply_markup=cancel_inline_kb("adm:plans"),
+    )
+
+
+@router.message(AdminAddPlanStates.waiting_price, F.text)
+async def msg_plan_price(message: Message, state: FSMContext) -> None:
+    price = parse_positive_int(message.text or "", allow_zero=True)
+    if price is None:
+        await message.answer("⚠️ لطفاً یک عدد معتبر برای قیمت وارد کنید.")
+        return
+    await state.update_data(price=price)
+    await state.set_state(AdminAddPlanStates.waiting_duration)
+    await message.answer(
+        "📅 مدت اعتبار پلن را به <b>روز</b> وارد کنید (مثلاً: <code>30</code>):",
+        reply_markup=cancel_inline_kb("adm:plans"),
+    )
+
+
+@router.message(AdminAddPlanStates.waiting_duration, F.text)
+async def msg_plan_duration(message: Message, state: FSMContext) -> None:
+    days = parse_positive_int(message.text or "", allow_zero=False)
+    if days is None:
+        await message.answer("⚠️ لطفاً یک عدد مثبت برای مدت اعتبار (روز) وارد کنید.")
+        return
+    await state.update_data(duration_days=days)
+    await state.set_state(AdminAddPlanStates.waiting_2fa_limit)
+    await message.answer(
+        "🔐 سقف مجاز دریافت کد 2FA برای هر سفارش را وارد کنید:\n"
+        "(عدد <code>0</code> یعنی نامحدود، مثلاً: <code>3</code>)",
+        reply_markup=cancel_inline_kb("adm:plans"),
+    )
+
+
+@router.message(AdminAddPlanStates.waiting_2fa_limit, F.text)
+async def msg_plan_2fa_limit(message: Message, state: FSMContext) -> None:
+    limit = parse_positive_int(message.text or "", allow_zero=True)
+    if limit is None:
+        await message.answer("⚠️ لطفاً عدد ۰ یا بیشتر وارد کنید.")
+        return
+    await state.update_data(max_2fa_requests=limit)
+    await state.set_state(AdminAddPlanStates.waiting_description)
+    await message.answer(
+        "📝 توضیحات کوتاه پلن را ارسال کنید (یا دکمه رد کردن را بزنید):",
+        reply_markup=skip_or_cancel_kb("adm:plan:skip_desc", "adm:plans"),
+    )
+
+
+async def _finalize_add_plan(
+    target: Message | CallbackQuery, state: FSMContext, db: Database, description: str
+) -> None:
+    data = await state.get_data()
+    plan_id = await db.create_plan(
+        name=data["name"],
+        price=int(data["price"]),
+        duration_days=int(data["duration_days"]),
+        max_2fa_requests=int(data["max_2fa_requests"]),
+        description=description,
+    )
+    await state.clear()
+    text = (
+        f"✅ پلن <b>{escape(data['name'])}</b> (#{plan_id}) با موفقیت ایجاد شد!\n"
+        f"💵 قیمت: <b>{format_toman(int(data['price']))}</b>\n"
+        f"📅 مدت: <b>{data['duration_days']} روز</b>\n"
+        f"🔐 سقف 2FA: <b>{'نامحدود' if int(data['max_2fa_requests']) == 0 else data['max_2fa_requests']}</b>"
+    )
+    kb = admin_back_kb("adm:plans", "📋 بازگشت به پلن‌ها")
+    if isinstance(target, CallbackQuery) and target.message:
+        await target.message.edit_text(text, reply_markup=kb)
+        await target.answer("پلن ایجاد شد ✅")
+    elif isinstance(target, Message):
+        await target.answer(text, reply_markup=kb)
+
+
+@router.callback_query(AdminAddPlanStates.waiting_description, F.data == "adm:plan:skip_desc")
+async def cb_plan_skip_desc(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+    await _finalize_add_plan(callback, state, db, "")
+
+
+@router.message(AdminAddPlanStates.waiting_description, F.text)
+async def msg_plan_desc(message: Message, state: FSMContext, db: Database) -> None:
+    await _finalize_add_plan(message, state, db, (message.text or "").strip())
+
+
+async def _render_plan_detail(
+    target: Message | CallbackQuery, plan_id: int, db: Database, *, edit: bool = True
+) -> None:
+    plan = await db.get_plan(plan_id)
+    if not plan:
+        if isinstance(target, CallbackQuery):
+            await target.answer("پلن یافت نشد.", show_alert=True)
+        return
+    status = "فعال 🟢" if plan["is_active"] else "غیرفعال 🔴"
+    limit_text = (
+        "نامحدود" if int(plan["max_2fa_requests"]) == 0 else f"{plan['max_2fa_requests']} بار"
+    )
+    text = (
+        f"📋 <b>جزئیات پلن #{plan['id']}</b>\n\n"
+        f"نام: <b>{escape(plan['name'])}</b>\n"
+        f"وضعیت: <b>{status}</b>\n"
+        f"قیمت: <b>{format_toman(int(plan['price']))}</b>\n"
+        f"مدت اعتبار: <b>{plan['duration_days']} روز</b>\n"
+        f"سقف 2FA: <b>{limit_text}</b>\n"
+        f"تعداد فروش: <b>{plan['sold_count']} سفارش</b>\n"
+        f"توضیحات: {escape(plan['description'] or 'ندارد')}\n\n"
+        f"ℹ️ همه پلن‌ها به صورت مشترک از اکانت‌های فعال انبار (بدون محدودیت ظرفیت) تحویل داده می‌شوند."
+    )
+    kb = admin_plan_detail_kb(plan_id, bool(plan["is_active"]))
+    if isinstance(target, CallbackQuery):
+        if edit and target.message:
+            await target.message.edit_text(text, reply_markup=kb)
+        elif target.message:
+            await target.message.answer(text, reply_markup=kb)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("adm:plan:view:"))
+async def cb_admin_plan_view(callback: CallbackQuery, db: Database) -> None:
+    plan_id = int(callback.data.split(":")[3])
+    await _render_plan_detail(callback, plan_id, db, edit=True)
+
+
+@router.callback_query(F.data.startswith("adm:plan:toggle:"))
+async def cb_admin_plan_toggle(callback: CallbackQuery, db: Database) -> None:
+    plan_id = int(callback.data.split(":")[3])
+    plan = await db.get_plan(plan_id)
+    if not plan:
+        await callback.answer("پلن یافت نشد.", show_alert=True)
+        return
+    new_val = 0 if plan["is_active"] else 1
+    await db.update_plan_field(plan_id, "is_active", new_val)
+    await _render_plan_detail(callback, plan_id, db, edit=True)
+
+
+@router.callback_query(F.data.startswith("adm:plan:del:"))
+async def cb_admin_plan_del(callback: CallbackQuery, db: Database) -> None:
+    plan_id = int(callback.data.split(":")[3])
+    ok, msg = await db.delete_plan(plan_id)
+    if not ok:
+        await callback.answer(msg, show_alert=True)
+        return
+    plans = await db.list_plans(active_only=False)
+    if callback.message:
+        await callback.message.edit_text(
+            f"✅ {msg}\n\n📋 <b>مدیریت پلن‌ها:</b>", reply_markup=admin_plans_kb(plans)
+        )
+    await callback.answer("حذف شد")
+
+
+@router.callback_query(F.data.startswith("adm:plan:edit:"))
+async def cb_admin_plan_edit(callback: CallbackQuery, state: FSMContext) -> None:
+    _, _, _, plan_id_str, field = callback.data.split(":")
+    plan_id = int(plan_id_str)
+    await state.update_data(plan_id=plan_id, field=field)
+    await state.set_state(AdminEditPlanStates.waiting_value)
+    if callback.message:
+        await callback.message.edit_text(
+            f"✏️ مقدار جدید برای <b>{_plan_field_label(field)}</b> را ارسال کنید:",
+            reply_markup=cancel_inline_kb(f"adm:plan:view:{plan_id}"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminEditPlanStates.waiting_value, F.text)
+async def msg_admin_plan_edit_value(
+    message: Message, state: FSMContext, db: Database
+) -> None:
+    data = await state.get_data()
+    plan_id = int(data["plan_id"])
+    field = str(data["field"])
+    raw = (message.text or "").strip()
+
+    value: Any
+    if field in ("price", "max_2fa_requests"):
+        parsed = parse_positive_int(raw, allow_zero=True)
+        if parsed is None:
+            await message.answer("⚠️ لطفاً یک عدد معتبر (۰ یا بیشتر) وارد کنید.")
+            return
+        value = parsed
+    elif field == "duration_days":
+        parsed = parse_positive_int(raw, allow_zero=False)
+        if parsed is None:
+            await message.answer("⚠️ لطفاً یک عدد مثبت وارد کنید.")
+            return
+        value = parsed
+    else:
+        if field == "name" and not raw:
+            await message.answer("⚠️ نام پلن نمی‌تواند خالی باشد.")
+            return
+        value = raw
+
+    await db.update_plan_field(plan_id, field, value)
+    await state.clear()
+    await message.answer("✅ تغییر با موفقیت ذخیره شد.")
+    await _render_plan_detail(message, plan_id, db, edit=False)
+
+
+# ---------- Accounts Management ----------
+
+
+@router.callback_query(F.data == "adm:accounts")
+async def cb_admin_accounts(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+    await state.clear()
+    active_cnt = await db.count_active_accounts()
+    if callback.message:
+        await callback.message.edit_text(
+            "🔑 <b>مدیریت انبار مشترک اکانت‌ها</b>\n\n"
+            f"تعداد اکانت‌های فعال فعلی: <b>{active_cnt}</b>\n"
+            "هر اکانتی که اضافه کنید برای همه پلن‌ها و بدون محدودیت تعداد فروش قابل تحویل است.\n"
+            "می‌توانید برای هر اکانت کلید TOTP ثبت کنید تا کد 2FA آن خودکار تولید شود.",
+            reply_markup=admin_accounts_menu_kb(),
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:acc:add")
+async def cb_admin_acc_add(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminAddAccountStates.waiting_username)
+    if callback.message:
+        await callback.message.edit_text(
+            "➕ <b>افزودن اکانت جدید</b>\n\n"
+            "نام کاربری (Username/Email) اکانت ویندسکرایب را ارسال کنید:",
+            reply_markup=cancel_inline_kb("adm:accounts"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminAddAccountStates.waiting_username, F.text)
+async def msg_acc_username(message: Message, state: FSMContext) -> None:
+    username = (message.text or "").strip()
+    if not username:
+        await message.answer("⚠️ نام کاربری نمی‌تواند خالی باشد.")
+        return
+    await state.update_data(username=username)
+    await state.set_state(AdminAddAccountStates.waiting_password)
+    await message.answer(
+        "🔑 رمز عبور اکانت را ارسال کنید:",
+        reply_markup=cancel_inline_kb("adm:accounts"),
+    )
+
+
+@router.message(AdminAddAccountStates.waiting_password, F.text)
+async def msg_acc_password(message: Message, state: FSMContext) -> None:
+    password = (message.text or "").strip()
+    if not password:
+        await message.answer("⚠️ رمز عبور نمی‌تواند خالی باشد.")
+        return
+    await state.update_data(password=password)
+    await state.set_state(AdminAddAccountStates.waiting_totp)
+    await message.answer(
+        "🔐 کلید <b>TOTP Secret</b> (یا لینک <code>otpauth://</code>) را برای تولید خودکار کد 2FA ارسال کنید.\n\n"
+        "اگر می‌خواهید کد 2FA این اکانت <b>دستی توسط ادمین</b> ارسال شود، دکمه «رد کردن» را بزنید:",
+        reply_markup=skip_or_cancel_kb("adm:acc:skip_totp", "adm:accounts"),
+    )
+
+
+async def _finalize_add_account(
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    db: Database,
+    totp_secret: str | None,
+) -> None:
+    data = await state.get_data()
+    acc_id = await db.add_account(
+        username=data["username"],
+        password=data["password"],
+        totp_secret=totp_secret,
+    )
+    await state.clear()
+    mode = "خودکار (TOTP) ⚡" if totp_secret else "دستی توسط ادمین 👤"
+    text = (
+        f"✅ اکانت <b>#{acc_id}</b> با موفقیت به انبار مشترک اضافه شد!\n\n"
+        f"👤 یوزرنیم: <code>{escape(data['username'])}</code>\n"
+        f"♾ ظرفیت فروش: <b>نامحدود</b> (مشترک برای همه پلن‌ها)\n"
+        f"🔐 نحوه 2FA: <b>{mode}</b>"
+    )
+    kb = admin_back_kb("adm:accounts", "🔑 بازگشت به اکانت‌ها")
+    if isinstance(target, CallbackQuery) and target.message:
+        await target.message.edit_text(text, reply_markup=kb)
+        await target.answer("اکانت اضافه شد ✅")
+    elif isinstance(target, Message):
+        await target.answer(text, reply_markup=kb)
+
+
+@router.callback_query(AdminAddAccountStates.waiting_totp, F.data == "adm:acc:skip_totp")
+async def cb_acc_skip_totp(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    await _finalize_add_account(callback, state, db, None)
+
+
+@router.message(AdminAddAccountStates.waiting_totp, F.text)
+async def msg_acc_totp(message: Message, state: FSMContext, db: Database) -> None:
+    normalized = normalize_totp_secret(message.text or "")
+    if not normalized:
+        await message.answer(
+            "⚠️ کلید TOTP معتبر نیست. لطفاً یک کلید Base32 صحیح یا لینک <code>otpauth://</code> ارسال کنید "
+            "یا دکمه رد کردن را بزنید.",
+            reply_markup=skip_or_cancel_kb("adm:acc:skip_totp", "adm:accounts"),
+        )
+        return
+    await _finalize_add_account(message, state, db, normalized)
+
+
+# ---------- Bulk Account Import ----------
+
+
+@router.callback_query(F.data == "adm:acc:bulk")
+async def cb_admin_acc_bulk(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminBulkImportStates.waiting_lines)
+    if callback.message:
+        await callback.message.edit_text(
+            "📥 <b>افزودن دسته‌ای اکانت (Bulk Import)</b>\n\n"
+            "لیست اکانت‌ها را در هر خط به یکی از فرمت‌های زیر ارسال کنید:\n\n"
+            "<code>user|pass</code>\n"
+            "<code>user|pass|TOTP_SECRET</code>\n"
+            "(فرمت <code>user:pass</code> هم پشتیبانی می‌شود؛ استفاده از <code>|</code> برای رمزهای دارای <code>:</code> پیشنهاد می‌شود.)",
+            reply_markup=cancel_inline_kb("adm:accounts"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminBulkImportStates.waiting_lines, F.text)
+async def msg_bulk_lines(message: Message, state: FSMContext, db: Database) -> None:
+    added = 0
+    errors: list[str] = []
+    for idx, line in enumerate((message.text or "").splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parsed = parse_account_line(stripped)
+        if parsed is None:
+            errors.append(f"خط {idx}: فرمت نامعتبر")
+            continue
+        username, password, raw_totp = parsed
+        normalized_totp: str | None = None
+        if raw_totp:
+            normalized_totp = normalize_totp_secret(raw_totp)
+            if not normalized_totp:
+                errors.append(f"خط {idx} ({escape(username)}): کلید TOTP نامعتبر")
+                continue
+        await db.add_account(
+            username=username,
+            password=password,
+            totp_secret=normalized_totp,
+        )
+        added += 1
+
+    await state.clear()
+    lines = [f"✅ تعداد <b>{added}</b> اکانت با موفقیت به انبار مشترک ثبت شد."]
+    if errors:
+        preview = "\n".join(errors[:10])
+        more = f"\n... و {len(errors) - 10} خطای دیگر" if len(errors) > 10 else ""
+        lines.append(f"\n⚠️ <b>خطاها ({len(errors)}):</b>\n{preview}{more}")
+    await message.answer(
+        "\n".join(lines),
+        reply_markup=admin_back_kb("adm:accounts", "🔑 بازگشت به اکانت‌ها"),
+    )
+
+
+# ---------- List / View / Edit Accounts ----------
+
+
+@router.callback_query(F.data.startswith("adm:acc:list:"))
+async def cb_admin_acc_list(callback: CallbackQuery, db: Database) -> None:
+    parts = callback.data.split(":")
+    page = max(0, int(parts[-1]))
+    page_size = 10
+
+    rows = await db.list_accounts(limit=page_size + 1, offset=page * page_size)
+    has_next = len(rows) > page_size
+    accounts = rows[:page_size]
+
+    if not accounts:
+        text = "📭 هیچ اکانتی در این بخش ثبت نشده است."
+    else:
+        text = f"📄 <b>لیست اکانت‌ها</b> (صفحه {page + 1}):\nروی هر اکانت بزنید تا جزئیات و تنظیمات را ببینید:"
+    if callback.message:
+        await callback.message.edit_text(
+            text, reply_markup=admin_accounts_list_kb(accounts, page, has_next)
+        )
+    await callback.answer()
+
+
+async def _render_account_detail(
+    target: Message | CallbackQuery, account_id: int, db: Database, *, edit: bool = True
+) -> None:
+    acc = await db.get_account(account_id)
+    if not acc:
+        if isinstance(target, CallbackQuery):
+            await target.answer("اکانت یافت نشد.", show_alert=True)
+        return
+    status = "فعال 🟢" if acc["is_active"] else "غیرفعال 🔴"
+    totp_status = "خودکار (TOTP ثبت شده) ⚡" if acc.get("totp_secret") else "دستی توسط ادمین 👤"
+    text = (
+        f"🔑 <b>جزئیات اکانت #{acc['id']}</b>\n\n"
+        f"وضعیت: <b>{status}</b>\n"
+        f"👤 یوزرنیم: <code>{escape(acc['username'])}</code>\n"
+        f"🔑 پسورد: <code>{escape(acc['password'])}</code>\n"
+        f"📊 تعداد دفعات فروش: <b>{acc['used_count']} بار</b> (ظرفیت نامحدود ♾)\n"
+        f"🔐 نحوه 2FA: <b>{totp_status}</b>"
+    )
+    kb = admin_account_detail_kb(account_id, bool(acc["is_active"]))
+    if isinstance(target, CallbackQuery):
+        if edit and target.message:
+            await target.message.edit_text(text, reply_markup=kb)
+        elif target.message:
+            await target.message.answer(text, reply_markup=kb)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("adm:acc:view:"))
+async def cb_admin_acc_view(callback: CallbackQuery, db: Database) -> None:
+    acc_id = int(callback.data.split(":")[3])
+    await _render_account_detail(callback, acc_id, db, edit=True)
+
+
+@router.callback_query(F.data.startswith("adm:acc:toggle:"))
+async def cb_admin_acc_toggle(callback: CallbackQuery, db: Database) -> None:
+    acc_id = int(callback.data.split(":")[3])
+    res = await db.toggle_account(acc_id)
+    if res is None:
+        await callback.answer("اکانت یافت نشد.", show_alert=True)
+        return
+    await _render_account_detail(callback, acc_id, db, edit=True)
+
+
+@router.callback_query(F.data.startswith("adm:acc:del:"))
+async def cb_admin_acc_del(callback: CallbackQuery, db: Database) -> None:
+    acc_id = int(callback.data.split(":")[3])
+    ok, msg = await db.delete_account(acc_id)
+    if not ok:
+        await callback.answer(msg, show_alert=True)
+        return
+    if callback.message:
+        await callback.message.edit_text(
+            f"✅ {msg}", reply_markup=admin_back_kb("adm:acc:list:0", "📄 بازگشت به لیست اکانت‌ها")
+        )
+    await callback.answer("حذف شد")
+
+
+@router.callback_query(F.data.startswith("adm:acc:totp:"))
+async def cb_admin_acc_totp(callback: CallbackQuery, state: FSMContext) -> None:
+    acc_id = int(callback.data.split(":")[3])
+    await state.update_data(account_id=acc_id)
+    await state.set_state(AdminEditAccountTotpStates.waiting_secret)
+    if callback.message:
+        await callback.message.edit_text(
+            f"🔐 کلید جدید <b>TOTP Secret</b> (یا لینک <code>otpauth://</code>) برای اکانت <code>#{acc_id}</code> را ارسال کنید.\n"
+            "برای حذف کلید و تبدیل به حالت دستی، دکمه «رد کردن / حذف کلید» را بزنید:",
+            reply_markup=skip_or_cancel_kb("adm:acc:clear_totp", f"adm:acc:view:{acc_id}"),
+        )
+    await callback.answer()
+
+
+@router.callback_query(AdminEditAccountTotpStates.waiting_secret, F.data == "adm:acc:clear_totp")
+async def cb_admin_acc_clear_totp(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    data = await state.get_data()
+    acc_id = int(data["account_id"])
+    await db.update_account_totp(acc_id, None)
+    await state.clear()
+    await _render_account_detail(callback, acc_id, db, edit=True)
+
+
+@router.message(AdminEditAccountTotpStates.waiting_secret, F.text)
+async def msg_admin_acc_totp(message: Message, state: FSMContext, db: Database) -> None:
+    normalized = normalize_totp_secret(message.text or "")
+    if not normalized:
+        await message.answer("⚠️ کلید TOTP نامعتبر است. لطفاً کلید Base32 صحیح وارد کنید.")
+        return
+    data = await state.get_data()
+    acc_id = int(data["account_id"])
+    await db.update_account_totp(acc_id, normalized)
+    await state.clear()
+    await message.answer("✅ کلید TOTP با موفقیت به‌روزرسانی شد.")
+    await _render_account_detail(message, acc_id, db, edit=False)
+
+
+# ---------- Top-up Approvals ----------
+
+
+@router.callback_query(F.data == "adm:topups")
+async def cb_admin_topups(callback: CallbackQuery, bot: Bot, db: Database) -> None:
+    pending = await db.list_pending_topups(limit=10)
+    if not pending:
+        if callback.message:
+            await callback.message.edit_text(
+                "✅ هیچ درخواست شارژ در انتظاری وجود ندارد.",
+                reply_markup=admin_back_kb(),
+            )
+        await callback.answer()
+        return
+
+    await callback.answer(f"{len(pending)} درخواست در انتظار")
+    if callback.message:
+        await callback.message.answer(
+            f"💳 <b>{len(pending)} درخواست شارژ در انتظار بررسی:</b>"
+        )
+    for t in pending:
+        caption = (
+            f"💳 <b>درخواست شارژ #{t['id']}</b>\n\n"
+            f"👤 کاربر: {user_display_html(t['user_id'], t['user_full_name'], t.get('user_username'))}\n"
+            f"💵 مبلغ: <b>{format_toman(int(t['amount']))}</b>"
+        )
+        if t.get("user_note"):
+            caption += f"\n📝 توضیح کاربر: {escape(t['user_note'])}"
+        kb = admin_topup_action_kb(int(t["id"]))
+        chat_id = callback.from_user.id
+        try:
+            if t["receipt_type"] == "photo":
+                await bot.send_photo(chat_id, photo=t["receipt_file_id"], caption=caption, reply_markup=kb)
+            else:
+                await bot.send_document(chat_id, document=t["receipt_file_id"], caption=caption, reply_markup=kb)
+        except Exception:
+            await bot.send_message(chat_id, caption + "\n(عدم دسترسی به فایل رسید)", reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("adm:topup:ok:"))
+async def cb_admin_topup_approve(
+    callback: CallbackQuery, bot: Bot, db: Database
+) -> None:
+    topup_id = int(callback.data.split(":")[3])
+    result = await db.approve_topup(topup_id, callback.from_user.id)
+    if result is None:
+        await callback.answer("این درخواست قبلاً بررسی شده است.", show_alert=True)
+        return
+
+    if callback.message:
+        new_note = f"\n\n✅ تایید شد توسط ادمین (مبلغ {format_toman(int(result['amount']))} به کیف پول افزوده شد)."
+        try:
+            if callback.message.caption is not None:
+                await callback.message.edit_caption(caption=(callback.message.caption or "") + new_note)
+            else:
+                await callback.message.edit_text((callback.message.text or "") + new_note)
+        except Exception:
+            pass
+
+    try:
+        await bot.send_message(
+            int(result["user_id"]),
+            f"✅ <b>شارژ کیف پول شما تایید شد!</b>\n\n"
+            f"🧾 شماره پیگیری: <code>#{topup_id}</code>\n"
+            f"💵 مبلغ واریزی: <b>{format_toman(int(result['amount']))}</b>\n"
+            f"💰 موجودی جدید: <b>{format_toman(int(result['user_balance']))}</b>",
+        )
+    except Exception:
+        logger.exception("Failed to notify user %s about approved topup %s", result["user_id"], topup_id)
+
+    await callback.answer("شارژ تایید و اعمال شد ✅")
+
+
+@router.callback_query(F.data.startswith("adm:topup:no:"))
+async def cb_admin_topup_reject_start(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    topup_id = int(callback.data.split(":")[3])
+    topup = await db.get_topup(topup_id)
+    if not topup or topup["status"] != "pending":
+        await callback.answer("این درخواست قبلاً بررسی شده است.", show_alert=True)
+        return
+
+    await state.update_data(topup_id=topup_id)
+    await state.set_state(AdminRejectTopUpStates.waiting_reason)
+    if callback.message:
+        await callback.message.answer(
+            f"❌ دلیل رد کردن درخواست شارژ <code>#{topup_id}</code> را بنویسید (یا «رد کردن» بدون توضیح را بزنید):",
+            reply_markup=skip_or_cancel_kb("adm:topup:no_skip", "adm:menu"),
+        )
+    await callback.answer()
+
+
+async def _finalize_reject_topup(
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    bot: Bot,
+    db: Database,
+    reason: str,
+) -> None:
+    data = await state.get_data()
+    topup_id = int(data["topup_id"])
+    admin_id = target.from_user.id
+    result = await db.reject_topup(topup_id, admin_id, reason)
+    await state.clear()
+
+    if result is None:
+        msg = "این درخواست قبلاً بررسی شده است."
+        if isinstance(target, CallbackQuery):
+            await target.answer(msg, show_alert=True)
+        else:
+            await target.answer(msg)
+        return
+
+    reason_line = f"\n📝 دلیل: {escape(reason)}" if reason else ""
+    try:
+        await bot.send_message(
+            int(result["user_id"]),
+            f"❌ <b>درخواست شارژ #{topup_id} رد شد.</b>\n"
+            f"💵 مبلغ: {format_toman(int(result['amount']))}{reason_line}\n\n"
+            "در صورت بروز اشتباه با پشتیبانی تماس بگیرید.",
+        )
+    except Exception:
+        logger.exception("Failed to notify user %s about rejected topup %s", result["user_id"], topup_id)
+
+    confirm = f"❌ درخواست شارژ #{topup_id} رد شد و به کاربر اطلاع داده شد."
+    if isinstance(target, CallbackQuery) and target.message:
+        await target.message.edit_text(confirm, reply_markup=admin_back_kb())
+        await target.answer("رد شد")
+    elif isinstance(target, Message):
+        await target.answer(confirm, reply_markup=admin_back_kb())
+
+
+@router.callback_query(AdminRejectTopUpStates.waiting_reason, F.data == "adm:topup:no_skip")
+async def cb_admin_topup_reject_skip(
+    callback: CallbackQuery, state: FSMContext, bot: Bot, db: Database
+) -> None:
+    await _finalize_reject_topup(callback, state, bot, db, "")
+
+
+@router.message(AdminRejectTopUpStates.waiting_reason, F.text)
+async def msg_admin_topup_reject_reason(
+    message: Message, state: FSMContext, bot: Bot, db: Database
+) -> None:
+    await _finalize_reject_topup(message, state, bot, db, (message.text or "").strip())
+
+
+# ---------- Manual 2FA Queue ----------
+
+
+@router.callback_query(F.data == "adm:2fa_queue")
+async def cb_admin_2fa_queue(callback: CallbackQuery, db: Database) -> None:
+    pending = await db.list_pending_2fa_requests(limit=15)
+    if not pending:
+        if callback.message:
+            await callback.message.edit_text(
+                "✅ هیچ درخواست کد 2FA در انتظاری وجود ندارد.",
+                reply_markup=admin_back_kb(),
+            )
+        await callback.answer()
+        return
+
+    await callback.answer(f"{len(pending)} درخواست در انتظار")
+    if callback.message:
+        await callback.message.answer(
+            f"🔐 <b>{len(pending)} درخواست 2FA در انتظار پاسخ:</b>"
+        )
+        for r in pending:
+            text = (
+                f"🔐 <b>درخواست 2FA (#{r['id']})</b>\n"
+                f"🧾 سفارش: <code>#{r['order_id']}</code> ({escape(r['plan_name'])})\n"
+                f"👤 مشتری: {user_display_html(r['user_id'], r['user_full_name'], r.get('user_username'))}\n"
+                f"🔑 اکانت: <code>{escape(r['account_username'])}</code>"
+            )
+            await callback.message.answer(
+                text, reply_markup=admin_2fa_action_kb(int(r["id"]))
+            )
+
+
+@router.callback_query(F.data.startswith("adm:2fa:reply:"))
+async def cb_admin_2fa_reply_start(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    req_id = int(callback.data.split(":")[3])
+    req = await db.get_twofa_request(req_id)
+    if not req or req["status"] != "pending":
+        await callback.answer("این درخواست قبلاً پاسخ داده یا رد شده است.", show_alert=True)
+        return
+
+    await state.update_data(req_id=req_id)
+    await state.set_state(AdminTwoFAReplyStates.waiting_code)
+    if callback.message:
+        await callback.message.answer(
+            f"✍️ کد 2FA برای درخواست <code>#{req_id}</code> "
+            f"(اکانت <code>{escape(req['account_username'])}</code>) را ارسال کنید:",
+            reply_markup=cancel_inline_kb("adm:menu"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminTwoFAReplyStates.waiting_code, F.text)
+async def msg_admin_2fa_reply_code(
+    message: Message, state: FSMContext, bot: Bot, db: Database
+) -> None:
+    code = normalize_digits(message.text or "").strip()
+    if not code or len(code) > 32:
+        await message.answer("⚠️ لطفاً کد 2FA معتبر ارسال کنید.")
+        return
+
+    data = await state.get_data()
+    req_id = int(data["req_id"])
+    result = await db.answer_2fa_request(req_id, code, message.from_user.id)
+    await state.clear()
+
+    if result is None:
+        await message.answer(
+            "⚠️ این درخواست قبلاً توسط ادمین دیگری پاسخ داده یا رد شده است.",
+            reply_markup=admin_back_kb(),
+        )
+        return
+
+    order_id = int(result["order_id"])
+    try:
+        await bot.send_message(
+            int(result["user_id"]),
+            f"🔐 <b>کد 2FA سفارش #{order_id} دریافت شد!</b>\n\n"
+            f"کد ورود: <code>{escape(code)}</code>\n\n"
+            "لطفاً سریعاً کد را در اپلیکیشن یا سایت ویندسکرایب وارد کنید.",
+            reply_markup=totp_refresh_kb(order_id),
+        )
+        delivery_status = "و برای مشتری ارسال شد ✅"
+    except Exception:
+        logger.exception("Failed to send 2FA code to user %s", result["user_id"])
+        delivery_status = "اما ارسال پیام به مشتری با خطا مواجه شد ⚠️"
+
+    await message.answer(
+        f"✅ کد <code>{escape(code)}</code> برای درخواست #{req_id} ثبت {delivery_status}",
+        reply_markup=admin_back_kb(),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:2fa:reject:"))
+async def cb_admin_2fa_reject(
+    callback: CallbackQuery, bot: Bot, db: Database
+) -> None:
+    req_id = int(callback.data.split(":")[3])
+    result = await db.reject_2fa_request(req_id, callback.from_user.id)
+    if result is None:
+        await callback.answer("این درخواست قبلاً بررسی شده است.", show_alert=True)
+        return
+
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                (callback.message.text or "") + "\n\n❌ این درخواست رد شد."
+            )
+        except Exception:
+            pass
+
+    try:
+        await bot.send_message(
+            int(result["user_id"]),
+            f"❌ درخواست کد 2FA شماره <code>#{req_id}</code> (سفارش #{result['order_id']}) رد شد.\n"
+            "در صورت نیاز می‌توانید دوباره درخواست دهید یا با پشتیبانی تماس بگیرید.",
+        )
+    except Exception:
+        logger.exception("Failed to notify user %s about rejected 2FA %s", result["user_id"], req_id)
+
+    await callback.answer("درخواست رد شد")
+
+
+# ---------- Users Management ----------
+
+
+@router.callback_query(F.data == "adm:users")
+async def cb_admin_users(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminUserSearchStates.waiting_query)
+    if callback.message:
+        await callback.message.edit_text(
+            "👤 <b>مدیریت کاربران</b>\n\n"
+            "آیدی عددی یا یوزرنیم کاربر (مثلاً <code>@username</code> یا <code>123456789</code>) را ارسال کنید:",
+            reply_markup=cancel_inline_kb("adm:menu"),
+        )
+    await callback.answer()
+
+
+async def _render_user_detail(
+    target: Message | CallbackQuery, user_id: int, db: Database, *, edit: bool = False
+) -> None:
+    user = await db.get_user(user_id)
+    if not user:
+        if isinstance(target, CallbackQuery):
+            await target.answer("کاربر یافت نشد.", show_alert=True)
+        else:
+            await target.answer("کاربر یافت نشد.")
+        return
+
+    orders = await db.get_user_orders(user_id, limit=50)
+    status = "مسدود 🚫" if user["is_blocked"] else "عادی 🟢"
+    text = (
+        f"👤 <b>پروفایل کاربر</b>\n\n"
+        f"{user_display_html(user['user_id'], user['full_name'], user.get('username'))}\n"
+        f"💰 موجودی کیف پول: <b>{format_toman(int(user['balance']))}</b>\n"
+        f"📦 تعداد سفارش‌ها: <b>{len(orders)}</b>\n"
+        f"وضعیت حساب: <b>{status}</b>"
+    )
+    kb = admin_user_detail_kb(user_id, bool(user["is_blocked"]))
+    if isinstance(target, CallbackQuery):
+        if edit and target.message:
+            await target.message.edit_text(text, reply_markup=kb)
+        elif target.message:
+            await target.message.answer(text, reply_markup=kb)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+@router.message(AdminUserSearchStates.waiting_query, F.text)
+async def msg_admin_user_search(message: Message, state: FSMContext, db: Database) -> None:
+    query = normalize_digits(message.text or "").strip()
+    user = await db.find_user(query)
+    if not user:
+        await message.answer(
+            "⚠️ کاربری با این مشخصات یافت نشد. دوباره تلاش کنید یا انصراف بزنید.",
+            reply_markup=cancel_inline_kb("adm:menu"),
+        )
+        return
+    await state.clear()
+    await _render_user_detail(message, int(user["user_id"]), db, edit=False)
+
+
+@router.callback_query(F.data.startswith("adm:user:block:"))
+async def cb_admin_user_block(callback: CallbackQuery, db: Database) -> None:
+    user_id = int(callback.data.split(":")[3])
+    user = await db.get_user(user_id)
+    if not user:
+        await callback.answer("کاربر یافت نشد.", show_alert=True)
+        return
+    await db.set_user_blocked(user_id, not bool(user["is_blocked"]))
+    await _render_user_detail(callback, user_id, db, edit=True)
+
+
+@router.callback_query(F.data.startswith("adm:user:balance:"))
+async def cb_admin_user_balance(callback: CallbackQuery, state: FSMContext) -> None:
+    user_id = int(callback.data.split(":")[3])
+    await state.update_data(target_user_id=user_id)
+    await state.set_state(AdminUserSearchStates.waiting_balance_delta)
+    if callback.message:
+        await callback.message.answer(
+            f"💰 مقدار تغییر موجودی برای کاربر <code>{user_id}</code> را به تومان ارسال کنید:\n"
+            "برای افزایش: <code>+100000</code> یا <code>100000</code>\n"
+            "برای کسر: <code>-50000</code>",
+            reply_markup=cancel_inline_kb("adm:menu"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminUserSearchStates.waiting_balance_delta, F.text)
+async def msg_admin_user_balance_delta(
+    message: Message, state: FSMContext, bot: Bot, db: Database
+) -> None:
+    delta = parse_signed_int(message.text or "")
+    if delta is None or delta == 0:
+        await message.answer("⚠️ لطفاً یک عدد غیرصفر معتبر وارد کنید (مثلاً <code>+50000</code> یا <code>-20000</code>).")
+        return
+
+    data = await state.get_data()
+    target_user_id = int(data["target_user_id"])
+    try:
+        new_balance = await db.adjust_balance(
+            target_user_id, delta, "تغییر دستی توسط ادمین", actor_id=message.from_user.id
+        )
+    except ValueError as exc:
+        await message.answer(f"⚠️ {exc}")
+        return
+
+    await state.clear()
+    action_text = "افزایش" if delta > 0 else "کسر"
+    try:
+        await bot.send_message(
+            target_user_id,
+            f"💰 موجودی کیف پول شما توسط پشتیبانی <b>{format_toman(abs(delta))}</b> {action_text} یافت.\n"
+            f"موجودی فعلی: <b>{format_toman(new_balance)}</b>",
+        )
+    except Exception:
+        pass
+
+    await message.answer(
+        f"✅ موجودی کاربر <code>{target_user_id}</code> به‌روزرسانی شد.\n"
+        f"موجودی جدید: <b>{format_toman(new_balance)}</b>"
+    )
+    await _render_user_detail(message, target_user_id, db, edit=False)
+
+
+# ---------- Settings ----------
+
+
+@router.callback_query(F.data == "adm:settings")
+async def cb_admin_settings(callback: CallbackQuery, db: Database) -> None:
+    s = await db.get_all_settings()
+    text = (
+        "⚙️ <b>تنظیمات ربات</b>\n\n"
+        f"💳 شماره کارت: <code>{escape(s.get('card_number', ''))}</code>\n"
+        f"👤 صاحب کارت: <b>{escape(s.get('card_holder', ''))}</b>\n"
+        f"💵 حداقل شارژ: <b>{format_toman(int(s.get('min_topup', '0') or 0))}</b>\n"
+        f"📞 پشتیبانی: <b>{escape(s.get('support_username', ''))}</b>\n\n"
+        "برای تغییر هر مورد روی آن کلیک کنید:"
+    )
+    if callback.message:
+        await callback.message.edit_text(text, reply_markup=admin_settings_kb())
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:set:"))
+async def cb_admin_set_start(callback: CallbackQuery, state: FSMContext) -> None:
+    key = callback.data.split(":")[2]
+    await state.update_data(setting_key=key)
+    await state.set_state(AdminSettingStates.waiting_value)
+    if callback.message:
+        await callback.message.edit_text(
+            f"⚙️ مقدار جدید برای <b>{_setting_label(key)}</b> را ارسال کنید:",
+            reply_markup=cancel_inline_kb("adm:settings"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminSettingStates.waiting_value, F.text)
+async def msg_admin_set_value(message: Message, state: FSMContext, db: Database) -> None:
+    data = await state.get_data()
+    key = str(data["setting_key"])
+    raw = (message.text or "").strip()
+    if not raw:
+        await message.answer("⚠️ مقدار نمی‌تواند خالی باشد.")
+        return
+
+    if key == "min_topup":
+        val = parse_positive_int(raw, allow_zero=True)
+        if val is None:
+            await message.answer("⚠️ لطفاً یک عدد معتبر وارد کنید.")
+            return
+        raw = str(val)
+
+    await db.set_setting(key, raw)
+    await state.clear()
+    await message.answer(
+        f"✅ <b>{_setting_label(key)}</b> با موفقیت ذخیره شد.",
+        reply_markup=admin_back_kb("adm:settings", "⚙️ بازگشت به تنظیمات"),
+    )
+
+
+# ---------- Broadcast ----------
+
+
+@router.callback_query(F.data == "adm:broadcast")
+async def cb_admin_broadcast(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminBroadcastStates.waiting_message)
+    if callback.message:
+        await callback.message.edit_text(
+            "📢 <b>ارسال پیام همگانی</b>\n\n"
+            "پیام متنی (یا عکس/فایل دارای کپشن) مورد نظر را ارسال کنید تا برای همه کاربران فعال فوروارد/کپی شود:",
+            reply_markup=cancel_inline_kb("adm:menu"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminBroadcastStates.waiting_message)
+async def msg_admin_broadcast_send(
+    message: Message, state: FSMContext, bot: Bot, db: Database
+) -> None:
+    await state.clear()
+    user_ids = await db.get_all_user_ids()
+    status_msg = await message.answer(
+        f"⏳ در حال ارسال پیام به {len(user_ids)} کاربر..."
+    )
+
+    sent = 0
+    failed = 0
+    for uid in user_ids:
+        try:
+            await bot.copy_message(
+                chat_id=uid,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+
+    await status_msg.edit_text(
+        f"✅ ارسال همگانی به پایان رسید.\n"
+        f"ارسال موفق: <b>{sent}</b>\n"
+        f"ناموفق (بلاک/خطا): <b>{failed}</b>",
+        reply_markup=admin_back_kb(),
+    )
