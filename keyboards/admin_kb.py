@@ -349,6 +349,31 @@ def admin_setting_edit_kb(key: str, *, can_reset: bool = False) -> InlineKeyboar
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def admin_broadcast_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ تأیید و ارسال به همه",
+                    callback_data="adm:broadcast:confirm",
+                    style="success",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✏️ تغییر پیام",
+                    callback_data="adm:broadcast",
+                ),
+                InlineKeyboardButton(
+                    text="❌ لغو",
+                    callback_data="adm:broadcast:cancel",
+                    style="danger",
+                ),
+            ],
+        ]
+    )
+
+
 def skip_or_cancel_kb(skip_cb: str, cancel_cb: str = "adm:menu") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[

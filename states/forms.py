@@ -64,3 +64,4 @@ class AdminSettingStates(StatesGroup):
 
 class AdminBroadcastStates(StatesGroup):
     waiting_message = State()
+    confirming_send = State()

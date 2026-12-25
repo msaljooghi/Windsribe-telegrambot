@@ -17,6 +17,7 @@ from keyboards.admin_kb import (
     admin_accounts_list_kb,
     admin_accounts_menu_kb,
     admin_back_kb,
+    admin_broadcast_confirm_kb,
     admin_categories_kb,
     admin_category_detail_kb,
     admin_category_plans_kb,
@@ -31,7 +32,15 @@ from keyboards.admin_kb import (
     skip_or_cancel_kb,
     style_badge,
 )
-from keyboards.user_kb import BTN_ADMIN, cancel_inline_kb, totp_refresh_kb
+from keyboards.user_kb import (
+    ALL_MENU_BUTTONS,
+    BTN_ADMIN,
+    BTN_BACK_PREV,
+    BTN_CANCEL_PAYMENT,
+    BTN_CANCEL_RECEIPT,
+    cancel_inline_kb,
+    totp_refresh_kb,
+)
 from states.forms import (
     AdminAddAccountStates,
     AdminAddCategoryStates,
@@ -60,11 +69,50 @@ from utils import (
 logger = logging.getLogger(__name__)
 
 
+def is_command_or_menu_text(text: str | None) -> bool:
+    if not text:
+        return False
+    stripped = text.strip()
+    return stripped.startswith("/") or stripped in ALL_MENU_BUTTONS
+
+
 class IsAdminFilter(BaseFilter):
     async def __call__(self, event: Message | CallbackQuery, settings: Settings) -> bool:
         user = event.from_user
         return bool(user and settings.is_admin(user.id))
 
+
+class IsNotCommandOrMenuFilter(BaseFilter):
+    async def __call__(self, message: Message) -> bool:
+        return not is_command_or_menu_text(message.text)
+
+
+class IsInAdminStateFilter(BaseFilter):
+    async def __call__(self, message: Message, state: FSMContext) -> bool:
+        current = await state.get_state()
+        return bool(current and current.startswith("Admin"))
+
+
+class IsOtherCommandOrNavFilter(BaseFilter):
+    async def __call__(self, message: Message) -> bool:
+        if not message.text:
+            return False
+        stripped = message.text.strip()
+        if stripped.startswith("/start"):
+            # Let /start fall through to user_router
+            cmd_token = stripped.split(maxsplit=1)[0].split("@", 1)[0]
+            if cmd_token == "/start":
+                return False
+        return stripped.startswith("/") or stripped in {
+            BTN_BACK_PREV,
+            BTN_CANCEL_PAYMENT,
+            BTN_CANCEL_RECEIPT,
+        }
+
+
+NOT_CMD_OR_MENU = IsNotCommandOrMenuFilter()
+IN_ADMIN_STATE = IsInAdminStateFilter()
+_broadcast_lock = asyncio.Lock()
 
 router = Router(name="admin")
 router.message.filter(IsAdminFilter())
@@ -163,6 +211,15 @@ async def cmd_admin(message: Message, state: FSMContext, db: Database) -> None:
     await _show_admin_menu(message, db, edit=False)
 
 
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext, db: Database) -> None:
+    current = await state.get_state()
+    await state.clear()
+    if current:
+        await message.answer("❌ عملیات فعلی لغو شد.")
+    await _show_admin_menu(message, db, edit=False)
+
+
 @router.callback_query(F.data == "adm:menu")
 async def cb_admin_menu(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
     await state.clear()
@@ -230,7 +287,7 @@ async def cb_admin_cat_add(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.message(AdminAddCategoryStates.waiting_name, F.text)
+@router.message(AdminAddCategoryStates.waiting_name, F.text, NOT_CMD_OR_MENU)
 async def msg_cat_name(message: Message, state: FSMContext) -> None:
     name = (message.text or "").strip()
     if not name:
@@ -280,7 +337,7 @@ async def cb_cat_skip_desc(
     await _finalize_add_category(callback, state, db, "")
 
 
-@router.message(AdminAddCategoryStates.waiting_description, F.text)
+@router.message(AdminAddCategoryStates.waiting_description, F.text, NOT_CMD_OR_MENU)
 async def msg_cat_desc(message: Message, state: FSMContext, db: Database) -> None:
     await _finalize_add_category(message, state, db, (message.text or "").strip())
 
@@ -391,7 +448,7 @@ async def cb_admin_cat_edit(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.message(AdminEditCategoryStates.waiting_value, F.text)
+@router.message(AdminEditCategoryStates.waiting_value, F.text, NOT_CMD_OR_MENU)
 async def msg_admin_cat_edit_value(
     message: Message, state: FSMContext, db: Database
 ) -> None:
@@ -464,7 +521,7 @@ async def cb_admin_plan_add(
     await callback.answer()
 
 
-@router.message(AdminAddPlanStates.waiting_name, F.text)
+@router.message(AdminAddPlanStates.waiting_name, F.text, NOT_CMD_OR_MENU)
 async def msg_plan_name(message: Message, state: FSMContext) -> None:
     name = (message.text or "").strip()
     if not name:
@@ -479,7 +536,7 @@ async def msg_plan_name(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(AdminAddPlanStates.waiting_price, F.text)
+@router.message(AdminAddPlanStates.waiting_price, F.text, NOT_CMD_OR_MENU)
 async def msg_plan_price(message: Message, state: FSMContext) -> None:
     price = parse_positive_int(message.text or "", allow_zero=True)
     if price is None:
@@ -495,7 +552,7 @@ async def msg_plan_price(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(AdminAddPlanStates.waiting_2fa_limit, F.text)
+@router.message(AdminAddPlanStates.waiting_2fa_limit, F.text, NOT_CMD_OR_MENU)
 async def msg_plan_2fa_limit(message: Message, state: FSMContext) -> None:
     limit = parse_positive_int(message.text or "", allow_zero=True)
     if limit is None:
@@ -523,7 +580,7 @@ async def cb_plan_skip_dur(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.message(AdminAddPlanStates.waiting_duration, F.text)
+@router.message(AdminAddPlanStates.waiting_duration, F.text, NOT_CMD_OR_MENU)
 async def msg_plan_duration(message: Message, state: FSMContext) -> None:
     days = parse_positive_int(message.text or "", allow_zero=False)
     if days is None:
@@ -567,7 +624,7 @@ async def cb_plan_skip_desc(callback: CallbackQuery, state: FSMContext, db: Data
     await _finalize_add_plan(callback, state, db, "")
 
 
-@router.message(AdminAddPlanStates.waiting_description, F.text)
+@router.message(AdminAddPlanStates.waiting_description, F.text, NOT_CMD_OR_MENU)
 async def msg_plan_desc(message: Message, state: FSMContext, db: Database) -> None:
     await _finalize_add_plan(message, state, db, (message.text or "").strip())
 
@@ -716,7 +773,7 @@ async def cb_admin_plan_edit(callback: CallbackQuery, state: FSMContext) -> None
     await callback.answer()
 
 
-@router.message(AdminEditPlanStates.waiting_value, F.text)
+@router.message(AdminEditPlanStates.waiting_value, F.text, NOT_CMD_OR_MENU)
 async def msg_admin_plan_edit_value(
     message: Message, state: FSMContext, db: Database
 ) -> None:
@@ -786,7 +843,7 @@ async def cb_admin_acc_add(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.message(AdminAddAccountStates.waiting_username, F.text)
+@router.message(AdminAddAccountStates.waiting_username, F.text, NOT_CMD_OR_MENU)
 async def msg_acc_username(message: Message, state: FSMContext) -> None:
     username = (message.text or "").strip()
     if not username:
@@ -800,7 +857,7 @@ async def msg_acc_username(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(AdminAddAccountStates.waiting_password, F.text)
+@router.message(AdminAddAccountStates.waiting_password, F.text, NOT_CMD_OR_MENU)
 async def msg_acc_password(message: Message, state: FSMContext) -> None:
     password = (message.text or "").strip()
     if not password:
@@ -850,7 +907,7 @@ async def cb_acc_skip_totp(
     await _finalize_add_account(callback, state, db, None)
 
 
-@router.message(AdminAddAccountStates.waiting_totp, F.text)
+@router.message(AdminAddAccountStates.waiting_totp, F.text, NOT_CMD_OR_MENU)
 async def msg_acc_totp(message: Message, state: FSMContext, db: Database) -> None:
     normalized = normalize_totp_secret(message.text or "")
     if not normalized:
@@ -881,7 +938,7 @@ async def cb_admin_acc_bulk(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.message(AdminBulkImportStates.waiting_lines, F.text)
+@router.message(AdminBulkImportStates.waiting_lines, F.text, NOT_CMD_OR_MENU)
 async def msg_bulk_lines(message: Message, state: FSMContext, db: Database) -> None:
     added = 0
     errors: list[str] = []
@@ -1027,7 +1084,7 @@ async def cb_admin_acc_clear_totp(
     await _render_account_detail(callback, acc_id, db, edit=True)
 
 
-@router.message(AdminEditAccountTotpStates.waiting_secret, F.text)
+@router.message(AdminEditAccountTotpStates.waiting_secret, F.text, NOT_CMD_OR_MENU)
 async def msg_admin_acc_totp(message: Message, state: FSMContext, db: Database) -> None:
     normalized = normalize_totp_secret(message.text or "")
     if not normalized:
@@ -1181,7 +1238,7 @@ async def cb_admin_topup_reject_skip(
     await _finalize_reject_topup(callback, state, bot, db, "")
 
 
-@router.message(AdminRejectTopUpStates.waiting_reason, F.text)
+@router.message(AdminRejectTopUpStates.waiting_reason, F.text, NOT_CMD_OR_MENU)
 async def msg_admin_topup_reject_reason(
     message: Message, state: FSMContext, bot: Bot, db: Database
 ) -> None:
@@ -1241,7 +1298,7 @@ async def cb_admin_2fa_reply_start(
     await callback.answer()
 
 
-@router.message(AdminTwoFAReplyStates.waiting_code, F.text)
+@router.message(AdminTwoFAReplyStates.waiting_code, F.text, NOT_CMD_OR_MENU)
 async def msg_admin_2fa_reply_code(
     message: Message, state: FSMContext, bot: Bot, db: Database
 ) -> None:
@@ -1358,7 +1415,7 @@ async def _render_user_detail(
         await target.answer(text, reply_markup=kb)
 
 
-@router.message(AdminUserSearchStates.waiting_query, F.text)
+@router.message(AdminUserSearchStates.waiting_query, F.text, NOT_CMD_OR_MENU)
 async def msg_admin_user_search(message: Message, state: FSMContext, db: Database) -> None:
     query = normalize_digits(message.text or "").strip()
     user = await db.find_user(query)
@@ -1398,7 +1455,7 @@ async def cb_admin_user_balance(callback: CallbackQuery, state: FSMContext) -> N
     await callback.answer()
 
 
-@router.message(AdminUserSearchStates.waiting_balance_delta, F.text)
+@router.message(AdminUserSearchStates.waiting_balance_delta, F.text, NOT_CMD_OR_MENU)
 async def msg_admin_user_balance_delta(
     message: Message, state: FSMContext, bot: Bot, db: Database
 ) -> None:
@@ -1494,7 +1551,7 @@ async def cb_admin_set_reset(
     await callback.answer("بازگردانی شد ✅")
 
 
-@router.message(AdminSettingStates.waiting_value, F.text)
+@router.message(AdminSettingStates.waiting_value, F.text, NOT_CMD_OR_MENU)
 async def msg_admin_set_value(message: Message, state: FSMContext, db: Database) -> None:
     data = await state.get_data()
     key = str(data["setting_key"])
@@ -1527,21 +1584,106 @@ async def cb_admin_broadcast(callback: CallbackQuery, state: FSMContext) -> None
     if callback.message:
         await callback.message.edit_text(
             "📢 <b>ارسال پیام همگانی</b>\n\n"
-            "پیام متنی (یا عکس/فایل دارای کپشن) مورد نظر را ارسال کنید تا برای همه کاربران فعال فوروارد/کپی شود:",
+            "پیام متنی (یا عکس/فایل دارای کپشن) مورد نظر را ارسال کنید.\n"
+            "قبل از ارسال برای کاربران، پیش‌نمایش و تأیید نهایی از شما گرفته می‌شود.\n"
+            "(برای لغو می‌توانید /cancel یا دکمه انصراف را بزنید.)",
             reply_markup=cancel_inline_kb("adm:menu"),
         )
     await callback.answer()
 
 
-@router.message(AdminBroadcastStates.waiting_message)
-async def msg_admin_broadcast_send(
+@router.message(AdminBroadcastStates.waiting_message, NOT_CMD_OR_MENU)
+async def msg_admin_broadcast_preview(
     message: Message, state: FSMContext, bot: Bot, db: Database
 ) -> None:
-    await state.clear()
-    user_ids = await db.get_all_user_ids()
-    status_msg = await message.answer(
-        f"⏳ در حال ارسال پیام به {len(user_ids)} کاربر..."
+    if message.text is not None and not message.text.strip():
+        await message.answer(
+            "⚠️ پیام خالی نمی‌تواند ارسال شود. لطفاً متن یا رسانه معتبر ارسال کنید.",
+            reply_markup=cancel_inline_kb("adm:menu"),
+        )
+        return
+
+    try:
+        await bot.copy_message(
+            chat_id=message.chat.id,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+        )
+    except Exception:
+        logger.exception("Failed to preview broadcast message")
+        await message.answer(
+            "⚠️ امکان پیش‌نمایش این پیام وجود ندارد. لطفاً پیام دیگری ارسال کنید یا انصراف بزنید.",
+            reply_markup=cancel_inline_kb("adm:menu"),
+        )
+        return
+
+    recipients_count = len(await db.get_all_user_ids())
+    await state.update_data(
+        broadcast_chat_id=message.chat.id,
+        broadcast_message_id=message.message_id,
     )
+    await state.set_state(AdminBroadcastStates.confirming_send)
+    await message.answer(
+        "⚠️ <b>تأیید نهایی ارسال همگانی</b>\n\n"
+        f"پیام بالا برای <b>{recipients_count}</b> کاربر فعال ارسال خواهد شد.\n"
+        "آیا از ارسال آن مطمئن هستید؟",
+        reply_markup=admin_broadcast_confirm_kb(),
+    )
+
+
+@router.message(AdminBroadcastStates.confirming_send, NOT_CMD_OR_MENU)
+async def msg_admin_broadcast_confirm_reminder(message: Message) -> None:
+    await message.answer(
+        "⚠️ پیام شما هنوز ارسال نشده است.\n"
+        "لطفاً از دکمه‌های «✅ تأیید و ارسال به همه»، «✏️ تغییر پیام» یا «❌ لغو» استفاده کنید.",
+        reply_markup=admin_broadcast_confirm_kb(),
+    )
+
+
+@router.callback_query(
+    AdminBroadcastStates.confirming_send, F.data == "adm:broadcast:cancel"
+)
+async def cb_admin_broadcast_cancel(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await callback.message.edit_text(
+            "❌ ارسال همگانی لغو شد و هیچ پیامی برای کاربران ارسال نشد.",
+            reply_markup=admin_back_kb(),
+        )
+    await callback.answer("لغو شد")
+
+
+@router.callback_query(
+    AdminBroadcastStates.confirming_send, F.data == "adm:broadcast:confirm"
+)
+async def cb_admin_broadcast_confirm(
+    callback: CallbackQuery, state: FSMContext, bot: Bot, db: Database
+) -> None:
+    async with _broadcast_lock:
+        data = await state.get_data()
+        from_chat_id = data.get("broadcast_chat_id")
+        message_id = data.get("broadcast_message_id")
+        if from_chat_id is None or message_id is None:
+            await state.clear()
+            await callback.answer(
+                "این ارسال قبلاً انجام یا لغو شده است.", show_alert=True
+            )
+            return
+        await state.clear()
+
+    user_ids = await db.get_all_user_ids()
+    await callback.answer("ارسال همگانی آغاز شد")
+    if callback.message:
+        status_msg = await callback.message.edit_text(
+            f"⏳ در حال ارسال پیام به {len(user_ids)} کاربر..."
+        )
+    else:
+        status_msg = await bot.send_message(
+            callback.from_user.id,
+            f"⏳ در حال ارسال پیام به {len(user_ids)} کاربر...",
+        )
 
     sent = 0
     failed = 0
@@ -1549,8 +1691,8 @@ async def msg_admin_broadcast_send(
         try:
             await bot.copy_message(
                 chat_id=uid,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id,
+                from_chat_id=int(from_chat_id),
+                message_id=int(message_id),
             )
             sent += 1
         except Exception:
@@ -1562,4 +1704,19 @@ async def msg_admin_broadcast_send(
         f"ارسال موفق: <b>{sent}</b>\n"
         f"ناموفق (بلاک/خطا): <b>{failed}</b>",
         reply_markup=admin_back_kb(),
+    )
+
+
+@router.callback_query(F.data.in_({"adm:broadcast:confirm", "adm:broadcast:cancel"}))
+async def cb_admin_broadcast_stale(callback: CallbackQuery) -> None:
+    await callback.answer(
+        "این تأیید ارسال همگانی منقضی یا قبلاً انجام شده است.", show_alert=True
+    )
+
+
+@router.message(IN_ADMIN_STATE, IsOtherCommandOrNavFilter())
+async def msg_admin_ignore_command_or_nav(message: Message) -> None:
+    await message.answer(
+        "⚠️ دستورات و دکمه‌های منو در این مرحله به‌عنوان ورودی پذیرفته نمی‌شوند.\n"
+        "برای لغو این مرحله، دستور /cancel یا دکمه انصراف را بزنید."
     )

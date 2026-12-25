@@ -24,6 +24,21 @@ BTN_BACK_PREV = "↩️ بازگشت"
 BTN_CANCEL_PAYMENT = "❌ لغو پرداخت و بازگشت"
 BTN_CANCEL_RECEIPT = "❌ لغو ارسال رسید و بازگشت"
 
+ALL_MENU_BUTTONS: frozenset[str] = frozenset(
+    {
+        BTN_BUY,
+        BTN_ORDERS,
+        BTN_WALLET,
+        BTN_RULES,
+        BTN_SUPPORT,
+        BTN_ADMIN,
+        BTN_HOME,
+        BTN_BACK_PREV,
+        BTN_CANCEL_PAYMENT,
+        BTN_CANCEL_RECEIPT,
+    }
+)
+
 VALID_BUTTON_STYLES = frozenset({"danger", "success", "primary"})
 
 TOPUP_PRESET_ROWS: tuple[tuple[int, int], ...] = (

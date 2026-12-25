@@ -520,6 +520,243 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await self.db.find_user("901"))
         self.assertIsNotNone(await self.db.find_user("@nodeadlock"))
 
+    async def test_all_admin_state_message_handlers_guard_commands_and_menus(self) -> None:
+        """AST invariant: every admin state message handler must apply NOT_CMD_OR_MENU."""
+        import ast
+        from pathlib import Path
+
+        source = Path("handlers/admin.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        allowed_unguarded = {
+            "cmd_admin",
+            "cmd_cancel",
+            "msg_admin_ignore_command_or_nav",
+        }
+        missing: list[str] = []
+        for node in tree.body:
+            if not isinstance(node, ast.AsyncFunctionDef):
+                continue
+            if node.name in allowed_unguarded:
+                continue
+            msg_decorators = [
+                d
+                for d in node.decorator_list
+                if isinstance(d, ast.Call)
+                and isinstance(d.func, ast.Attribute)
+                and d.func.attr == "message"
+            ]
+            if not msg_decorators:
+                continue
+            for dec in msg_decorators:
+                has_guard = any(
+                    isinstance(arg, ast.Name) and arg.id == "NOT_CMD_OR_MENU"
+                    for arg in dec.args
+                )
+                if not has_guard:
+                    missing.append(node.name)
+        self.assertEqual(missing, [], f"Admin handlers missing NOT_CMD_OR_MENU: {missing}")
+
+    async def test_broadcast_confirmation_and_admin_command_menu_isolation(self) -> None:
+        """Ensure broadcast requires confirmation and commands/menu buttons never leak into admin FSM steps."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from aiogram.fsm.context import FSMContext
+        from aiogram.fsm.storage.base import StorageKey
+        from aiogram.fsm.storage.memory import MemoryStorage
+
+        from handlers.admin import (
+            IsNotCommandOrMenuFilter,
+            IsOtherCommandOrNavFilter,
+            cb_admin_broadcast_cancel,
+            cb_admin_broadcast_confirm,
+            is_command_or_menu_text,
+            msg_admin_broadcast_preview,
+        )
+        from keyboards.user_kb import ALL_MENU_BUTTONS, BTN_BUY, BTN_WALLET
+        from states.forms import AdminBroadcastStates, AdminTwoFAReplyStates
+
+        # 1. Helper & filters block all commands and menu buttons, allow normal content & media
+        for text in ["/start", " /start@MyBot", "/admin", "/cancel", "/help", *ALL_MENU_BUTTONS]:
+            self.assertTrue(is_command_or_menu_text(text), f"Expected blocked: {text!r}")
+
+        for text in ["سلام به همه", "123456", "ab12-cd34", None]:
+            self.assertFalse(is_command_or_menu_text(text), f"Expected allowed: {text!r}")
+
+        not_cmd = IsNotCommandOrMenuFilter()
+        other_cmd = IsOtherCommandOrNavFilter()
+        m_start = MagicMock(text="/start")
+        m_buy = MagicMock(text=BTN_BUY)
+        m_unknown = MagicMock(text="/unknown")
+        m_media = MagicMock(text=None)
+        self.assertFalse(await not_cmd(m_start))
+        self.assertFalse(await not_cmd(m_buy))
+        self.assertFalse(await not_cmd(m_unknown))
+        self.assertTrue(await not_cmd(m_media))
+        # /start must pass through IsOtherCommandOrNavFilter so user_router handles it
+        self.assertFalse(await other_cmd(m_start))
+        self.assertTrue(await other_cmd(m_unknown))
+        self.assertFalse(await other_cmd(m_buy))
+
+        # 2. Prepare 2 active users and FSM context for admin 999
+        await self.db.upsert_user(1001, "u1", "User 1")
+        await self.db.upsert_user(1002, "u2", "User 2")
+        storage = MemoryStorage()
+        key = StorageKey(bot_id=1, chat_id=999, user_id=999)
+        state = FSMContext(storage=storage, key=key)
+
+        bot = MagicMock()
+        bot.copy_message = AsyncMock()
+        bot.send_message = AsyncMock()
+
+        # Enter broadcast waiting_message and send a message -> preview only, NO send to users!
+        await state.set_state(AdminBroadcastStates.waiting_message)
+        msg = MagicMock()
+        msg.text = "تخفیف ویژه!"
+        msg.chat.id = 999
+        msg.message_id = 55
+        msg.answer = AsyncMock()
+        await msg_admin_broadcast_preview(msg, state, bot, self.db)
+
+        self.assertEqual(await state.get_state(), AdminBroadcastStates.confirming_send.state)
+        # Only 1 copy_message call: the preview back to admin 999
+        self.assertEqual(bot.copy_message.await_count, 1)
+        self.assertEqual(bot.copy_message.call_args.kwargs["chat_id"], 999)
+
+        # Cancel sends 0 messages to users
+        cancel_cb = MagicMock()
+        cancel_cb.answer = AsyncMock()
+        cancel_cb.message.edit_text = AsyncMock()
+        await cb_admin_broadcast_cancel(cancel_cb, state)
+        self.assertIsNone(await state.get_state())
+        self.assertEqual(bot.copy_message.await_count, 1)
+
+        # Now confirm with concurrent double-click -> each user receives it EXACTLY ONCE
+        bot.copy_message.reset_mock()
+        await state.set_state(AdminBroadcastStates.waiting_message)
+        await msg_admin_broadcast_preview(msg, state, bot, self.db)
+        bot.copy_message.reset_mock()
+
+        def make_confirm_cb() -> MagicMock:
+            cb = MagicMock()
+            cb.from_user.id = 999
+            cb.answer = AsyncMock()
+            status_msg = MagicMock()
+            status_msg.edit_text = AsyncMock()
+            cb.message.edit_text = AsyncMock(return_value=status_msg)
+            return cb
+
+        cb1, cb2 = make_confirm_cb(), make_confirm_cb()
+        await asyncio.gather(
+            cb_admin_broadcast_confirm(cb1, state, bot, self.db),
+            cb_admin_broadcast_confirm(cb2, state, bot, self.db),
+        )
+        sent_to = sorted(c.kwargs["chat_id"] for c in bot.copy_message.call_args_list)
+        self.assertEqual(sent_to, [1001, 1002])
+        self.assertIsNone(await state.get_state())
+
+        # 3. Verify aiogram Dispatcher routing prevents /start & menu buttons from leaking into 2FA or broadcast
+        from datetime import datetime, timezone
+
+        from aiogram import Dispatcher
+        from aiogram.types import Chat, Message, Update, User
+
+        from config import Settings
+        from handlers import admin_router, user_router
+
+        admin_id = 999
+        settings = Settings(
+            bot_token="1:test",
+            admin_ids=frozenset({admin_id}),
+            database_path=self.db_path,
+            default_card_number="6037",
+            default_card_holder="Test",
+            default_support_username="@test",
+            default_min_topup=50000,
+        )
+        await self.db.add_account("ws_u", "ws_p")
+        plan_id = await self.db.create_plan("P", 10000)
+        await self.db.adjust_balance(1001, 100000, "init", actor_id=admin_id)
+        order = await self.db.purchase_plan(
+            1001, await self.db.create_purchase_token(1001, plan_id)
+        )
+        req_id = await self.db.create_manual_2fa_request(order.order_id, 1001)
+
+        dp = Dispatcher(storage=storage)
+        dp["db"] = self.db
+        dp["settings"] = settings
+        dp.include_router(admin_router)
+        dp.include_router(user_router)
+
+        async def feed_admin_text(text: str, update_id: int) -> None:
+            upd = Update(
+                update_id=update_id,
+                message=Message(
+                    message_id=update_id,
+                    date=datetime.now(timezone.utc),
+                    chat=Chat(id=admin_id, type="private"),
+                    from_user=User(id=admin_id, is_bot=False, first_name="Admin"),
+                    text=text,
+                ),
+            )
+            await dp.feed_update(bot, upd)
+
+        bot_mock = AsyncMock()
+        bot_mock.id = 1
+        bot_mock.copy_message = AsyncMock()
+        bot_mock.send_message = AsyncMock()
+        bot = bot_mock
+
+        try:
+            # Admin in waiting_code presses BTN_WALLET -> state clears, 2FA request stays pending!
+            await state.set_state(AdminTwoFAReplyStates.waiting_code)
+            await state.update_data(req_id=req_id)
+            await feed_admin_text(BTN_WALLET, 101)
+            self.assertIsNone(await state.get_state())
+            self.assertEqual((await self.db.get_twofa_request(req_id))["status"], "pending")
+
+            # Admin in waiting_code sends /start -> state clears, 2FA request stays pending!
+            await state.set_state(AdminTwoFAReplyStates.waiting_code)
+            await state.update_data(req_id=req_id)
+            await feed_admin_text("/start", 102)
+            self.assertIsNone(await state.get_state())
+            self.assertEqual((await self.db.get_twofa_request(req_id))["status"], "pending")
+
+            # Admin in waiting_code sends /unknown -> ignored safely, stays in waiting_code, 2FA stays pending!
+            await state.set_state(AdminTwoFAReplyStates.waiting_code)
+            await state.update_data(req_id=req_id)
+            await feed_admin_text("/unknown", 103)
+            self.assertEqual(await state.get_state(), AdminTwoFAReplyStates.waiting_code.state)
+            self.assertEqual((await self.db.get_twofa_request(req_id))["status"], "pending")
+
+            # Admin in waiting_code sends /cancel -> clears state cleanly, 2FA stays pending!
+            await feed_admin_text("/cancel", 104)
+            self.assertIsNone(await state.get_state())
+            self.assertEqual((await self.db.get_twofa_request(req_id))["status"], "pending")
+
+            # Admin in broadcast waiting_message sends /start and BTN_BUY -> NO broadcast!
+            bot_mock.copy_message.reset_mock()
+            await state.set_state(AdminBroadcastStates.waiting_message)
+            await feed_admin_text("/start", 105)
+            self.assertIsNone(await state.get_state())
+            self.assertEqual(bot_mock.copy_message.await_count, 0)
+
+            await state.set_state(AdminBroadcastStates.waiting_message)
+            await feed_admin_text(BTN_BUY, 106)
+            self.assertIsNone(await state.get_state())
+            self.assertEqual(bot_mock.copy_message.await_count, 0)
+
+            # Admin sends real 2FA code -> answered and delivered!
+            await state.set_state(AdminTwoFAReplyStates.waiting_code)
+            await state.update_data(req_id=req_id)
+            await feed_admin_text("654321", 107)
+            req_after = await self.db.get_twofa_request(req_id)
+            self.assertEqual(req_after["status"], "answered")
+            self.assertEqual(req_after["code"], "654321")
+        finally:
+            dp.sub_routers.clear()
+            admin_router._parent_router = None
+            user_router._parent_router = None
+
     async def test_categories_variants_and_order_name(self) -> None:
         from keyboards.user_kb import (
             BTN_HOME,
