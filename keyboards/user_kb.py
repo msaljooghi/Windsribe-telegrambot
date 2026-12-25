@@ -148,15 +148,22 @@ def plan_detail_kb(
     category_id: int | None,
     in_stock: bool,
     can_afford: bool,
+    purchase_token: str | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if in_stock:
         if can_afford:
+            token = (purchase_token or "").strip()
+            if not token:
+                raise ValueError("purchase_token is required when showing buy button")
+            callback_data = f"plan:buy:{token}"
+            if len(callback_data.encode("utf-8")) > 64:
+                raise ValueError("purchase_token exceeds Telegram callback_data limit")
             rows.append(
                 [
                     _ikb(
                         "✅ تایید و خرید با کیف پول",
-                        f"plan:buy:{plan_id}",
+                        callback_data,
                         "success",
                     )
                 ]

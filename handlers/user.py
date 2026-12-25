@@ -293,6 +293,10 @@ async def cb_plan_view(callback: CallbackQuery, db: Database) -> None:
             "afford_note": afford_note,
         },
     )
+    purchase_token: str | None = None
+    if in_stock and can_afford:
+        purchase_token = await db.create_purchase_token(user["user_id"], plan_id)
+
     if callback.message:
         await callback.message.edit_text(
             text,
@@ -301,6 +305,7 @@ async def cb_plan_view(callback: CallbackQuery, db: Database) -> None:
                 category_id=int(plan["category_id"]) if plan.get("category_id") is not None else None,
                 in_stock=in_stock,
                 can_afford=can_afford,
+                purchase_token=purchase_token,
             ),
         )
     await callback.answer()
@@ -312,9 +317,17 @@ async def cb_plan_buy(callback: CallbackQuery, db: Database) -> None:
     if not user:
         return
 
-    plan_id = int(callback.data.split(":")[2])
+    parts = (callback.data or "").split(":", 2)
+    purchase_token = parts[2].strip() if len(parts) == 3 else ""
+    if not purchase_token:
+        await callback.answer(
+            "شناسه تایید خرید نامعتبر است. لطفاً دوباره محصول را انتخاب کنید.",
+            show_alert=True,
+        )
+        return
+
     try:
-        result = await db.purchase_plan(user["user_id"], plan_id)
+        result = await db.purchase_plan(user["user_id"], purchase_token)
     except PurchaseError as exc:
         await callback.answer(exc.message, show_alert=True)
         return

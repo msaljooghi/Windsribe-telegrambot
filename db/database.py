@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import aiosqlite
@@ -11,6 +12,12 @@ import aiosqlite
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def utc_after_iso(seconds: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(
+        timespec="seconds"
+    )
 
 
 class PurchaseError(Exception):
@@ -157,11 +164,25 @@ CREATE TABLE IF NOT EXISTS orders (
     price_paid         INTEGER NOT NULL,
     max_2fa_requests   INTEGER NOT NULL DEFAULT 0,
     used_2fa_requests  INTEGER NOT NULL DEFAULT 0,
+    purchase_token     TEXT,
     status             TEXT NOT NULL DEFAULT 'delivered',
     created_at         TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS purchase_tokens (
+    token       TEXT PRIMARY KEY,
+    user_id     INTEGER NOT NULL REFERENCES users(user_id),
+    plan_id     INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    used_at     TEXT,
+    order_id    INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+    expires_at  TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_purchase_tokens_user
+    ON purchase_tokens(user_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS topups (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -225,6 +246,7 @@ class Database:
         await self._conn.executescript(SCHEMA_SQL)
         await self._migrate_accounts_table()
         await self._migrate_categories_and_plans()
+        await self._migrate_orders_purchase_token()
 
         defaults = dict(DEFAULT_SETTINGS_MAP)
         if default_settings:
@@ -339,6 +361,21 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_plans_category ON plans(category_id, is_active, sort_order, price)"
             )
 
+    async def _migrate_orders_purchase_token(self) -> None:
+        """Ensure orders.purchase_token column and its unique index exist."""
+        async with self.conn.execute("PRAGMA table_info(orders)") as cur:
+            cols = {str(row["name"]) for row in await cur.fetchall()}
+
+        if "purchase_token" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE orders ADD COLUMN purchase_token TEXT"
+            )
+
+        await self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_purchase_token "
+            "ON orders(purchase_token)"
+        )
+
     async def close(self) -> None:
         if self._conn is not None:
             await self._conn.close()
@@ -350,26 +387,29 @@ class Database:
             raise RuntimeError("Database is not connected")
         return self._conn
 
-        # ---------- Settings ----------
+    # ---------- Settings ----------
 
     async def get_setting(self, key: str, default: str = "") -> str:
-        async with self.conn.execute(
-            "SELECT value FROM settings WHERE key = ?", (key,)
-        ) as cur:
-            row = await cur.fetchone()
-            return str(row["value"]) if row else default
+        async with self._tx_lock:
+            async with self.conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ) as cur:
+                row = await cur.fetchone()
+                return str(row["value"]) if row else default
 
     async def set_setting(self, key: str, value: str) -> None:
-        await self.conn.execute(
-            "INSERT INTO settings(key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
+        async with self._tx_lock:
+            await self.conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
 
     async def get_all_settings(self) -> dict[str, str]:
-        async with self.conn.execute("SELECT key, value FROM settings") as cur:
-            rows = await cur.fetchall()
-            return {str(r["key"]): str(r["value"]) for r in rows}
+        async with self._tx_lock:
+            async with self.conn.execute("SELECT key, value FROM settings") as cur:
+                rows = await cur.fetchall()
+                return {str(r["key"]): str(r["value"]) for r in rows}
 
     # ---------- Users ----------
 
@@ -377,45 +417,52 @@ class Database:
         self, user_id: int, username: str | None, full_name: str
     ) -> dict[str, Any]:
         now = utc_now_iso()
-        await self.conn.execute(
-            """
-            INSERT INTO users(user_id, username, full_name, balance, is_blocked, created_at, updated_at)
-            VALUES (?, ?, ?, 0, 0, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                username = excluded.username,
-                full_name = excluded.full_name,
-                updated_at = excluded.updated_at
-            """,
-            (user_id, username, full_name, now, now),
-        )
-        user = await self.get_user(user_id)
-        assert user is not None
-        return user
+        async with self._tx_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO users(user_id, username, full_name, balance, is_blocked, created_at, updated_at)
+                VALUES (?, ?, ?, 0, 0, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = excluded.username,
+                    full_name = excluded.full_name,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, username, full_name, now, now),
+            )
+            async with self.conn.execute(
+                "SELECT * FROM users WHERE user_id = ?", (user_id,)
+            ) as cur:
+                row = await cur.fetchone()
+            assert row is not None
+            return dict(row)
 
     async def get_user(self, user_id: int) -> dict[str, Any] | None:
-        async with self.conn.execute(
-            "SELECT * FROM users WHERE user_id = ?", (user_id,)
-        ) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        async with self._tx_lock:
+            async with self.conn.execute(
+                "SELECT * FROM users WHERE user_id = ?", (user_id,)
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def find_user(self, query: str) -> dict[str, Any] | None:
         cleaned = query.strip().lstrip("@")
         if cleaned.isdigit():
             return await self.get_user(int(cleaned))
-        async with self.conn.execute(
-            "SELECT * FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
-            (cleaned,),
-        ) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        async with self._tx_lock:
+            async with self.conn.execute(
+                "SELECT * FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
+                (cleaned,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def get_all_user_ids(self) -> list[int]:
-        async with self.conn.execute(
-            "SELECT user_id FROM users WHERE is_blocked = 0"
-        ) as cur:
-            rows = await cur.fetchall()
-            return [int(r["user_id"]) for r in rows]
+        async with self._tx_lock:
+            async with self.conn.execute(
+                "SELECT user_id FROM users WHERE is_blocked = 0"
+            ) as cur:
+                rows = await cur.fetchall()
+                return [int(r["user_id"]) for r in rows]
 
     async def adjust_balance(
         self, user_id: int, delta: int, reason: str, actor_id: int | None = None
@@ -454,11 +501,12 @@ class Database:
                 raise
 
     async def set_user_blocked(self, user_id: int, blocked: bool) -> bool:
-        cur = await self.conn.execute(
-            "UPDATE users SET is_blocked = ?, updated_at = ? WHERE user_id = ?",
-            (1 if blocked else 0, utc_now_iso(), user_id),
-        )
-        return cur.rowcount > 0
+        async with self._tx_lock:
+            cur = await self.conn.execute(
+                "UPDATE users SET is_blocked = ?, updated_at = ? WHERE user_id = ?",
+                (1 if blocked else 0, utc_now_iso(), user_id),
+            )
+            return cur.rowcount > 0
 
     # ---------- Categories (Product Types) ----------
 
@@ -469,70 +517,83 @@ class Database:
         button_style: str = "",
         sort_order: int = 0,
     ) -> int:
-        cur = await self.conn.execute(
-            """
-            INSERT INTO categories(name, description, button_style, sort_order, is_active, created_at)
-            VALUES (?, ?, ?, ?, 1, ?)
-            """,
-            (name.strip(), description.strip(), button_style.strip(), int(sort_order), utc_now_iso()),
-        )
-        return int(cur.lastrowid)
+        async with self._tx_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO categories(name, description, button_style, sort_order, is_active, created_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                """,
+                (name.strip(), description.strip(), button_style.strip(), int(sort_order), utc_now_iso()),
+            )
+            return int(cur.lastrowid)
 
     async def get_category(self, category_id: int) -> dict[str, Any] | None:
-        async with self.conn.execute(
-            """
-            SELECT c.*,
-                   COUNT(DISTINCT p.id) AS plans_count,
-                   COUNT(DISTINCT CASE WHEN p.is_active = 1 THEN p.id END) AS active_plans_count
-            FROM categories c
-            LEFT JOIN plans p ON p.category_id = c.id
-            WHERE c.id = ?
-            GROUP BY c.id
-            """,
-            (category_id,),
-        ) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        async with self._tx_lock:
+            async with self.conn.execute(
+                """
+                SELECT c.*,
+                       COUNT(DISTINCT p.id) AS plans_count,
+                       COUNT(DISTINCT CASE WHEN p.is_active = 1 THEN p.id END) AS active_plans_count
+                FROM categories c
+                LEFT JOIN plans p ON p.category_id = c.id
+                WHERE c.id = ?
+                GROUP BY c.id
+                """,
+                (category_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def list_categories(self, *, active_only: bool = False) -> list[dict[str, Any]]:
         where = "WHERE c.is_active = 1" if active_only else ""
-        async with self.conn.execute(
-            f"""
-            SELECT c.*,
-                   COUNT(DISTINCT p.id) AS plans_count,
-                   COUNT(DISTINCT CASE WHEN p.is_active = 1 THEN p.id END) AS active_plans_count
-            FROM categories c
-            LEFT JOIN plans p ON p.category_id = c.id
-            {where}
-            GROUP BY c.id
-            ORDER BY c.sort_order ASC, c.id ASC
-            """
-        ) as cur:
-            rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+        async with self._tx_lock:
+            async with self.conn.execute(
+                f"""
+                SELECT c.*,
+                       COUNT(DISTINCT p.id) AS plans_count,
+                       COUNT(DISTINCT CASE WHEN p.is_active = 1 THEN p.id END) AS active_plans_count
+                FROM categories c
+                LEFT JOIN plans p ON p.category_id = c.id
+                {where}
+                GROUP BY c.id
+                ORDER BY c.sort_order ASC, c.id ASC
+                """
+            ) as cur:
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
 
     async def update_category_field(self, category_id: int, field: str, value: Any) -> bool:
         allowed = {"name", "description", "button_style", "sort_order", "is_active"}
         if field not in allowed:
             raise ValueError(f"Unsupported category field: {field}")
-        cur = await self.conn.execute(
-            f"UPDATE categories SET {field} = ? WHERE id = ?", (value, category_id)
-        )
-        return cur.rowcount > 0
+        async with self._tx_lock:
+            cur = await self.conn.execute(
+                f"UPDATE categories SET {field} = ? WHERE id = ?", (value, category_id)
+            )
+            return cur.rowcount > 0
 
     async def delete_category(self, category_id: int) -> tuple[bool, str]:
-        async with self.conn.execute(
-            "SELECT COUNT(*) AS cnt FROM plans WHERE category_id = ?", (category_id,)
-        ) as cur:
-            plans_cnt = int((await cur.fetchone())["cnt"])
-        if plans_cnt > 0:
-            return (
-                False,
-                "این نوع محصول دارای پلن/قیمت زیرمجموعه است. ابتدا آن‌ها را حذف یا به دسته دیگری منتقل کنید، یا این دسته را غیرفعال نمایید.",
-            )
+        async with self._tx_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                async with self.conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM plans WHERE category_id = ?", (category_id,)
+                ) as cur:
+                    plans_cnt = int((await cur.fetchone())["cnt"])
+                if plans_cnt > 0:
+                    await self.conn.execute("ROLLBACK")
+                    return (
+                        False,
+                        "این نوع محصول دارای پلن/قیمت زیرمجموعه است. ابتدا آن‌ها را حذف یا به دسته دیگری منتقل کنید، یا این دسته را غیرفعال نمایید.",
+                    )
 
-        cur = await self.conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
-        return (cur.rowcount > 0, "نوع محصول حذف شد." if cur.rowcount > 0 else "نوع محصول یافت نشد.")
+                cur = await self.conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
+                await self.conn.execute("COMMIT")
+                return (cur.rowcount > 0, "نوع محصول حذف شد." if cur.rowcount > 0 else "نوع محصول یافت نشد.")
+            except Exception:
+                if self.conn.in_transaction:
+                    await self.conn.execute("ROLLBACK")
+                raise
 
     # ---------- Plans (Variants inside a Category) ----------
 
@@ -547,55 +608,74 @@ class Database:
         button_style: str = "",
         sort_order: int = 0,
     ) -> int:
-        if category_id is None:
-            async with self.conn.execute(
-                "SELECT id FROM categories ORDER BY sort_order ASC, id ASC LIMIT 1"
-            ) as cur:
-                cat = await cur.fetchone()
-            if cat:
-                category_id = int(cat["id"])
-            else:
-                category_id = await self.create_category("ویندسکرایب پرو", button_style="danger")
+        now = utc_now_iso()
+        async with self._tx_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                target_cat_id = category_id
+                if target_cat_id is None:
+                    async with self.conn.execute(
+                        "SELECT id FROM categories ORDER BY sort_order ASC, id ASC LIMIT 1"
+                    ) as cur:
+                        cat = await cur.fetchone()
+                    if cat:
+                        target_cat_id = int(cat["id"])
+                    else:
+                        cat_cur = await self.conn.execute(
+                            """
+                            INSERT INTO categories(name, description, button_style, sort_order, is_active, created_at)
+                            VALUES (?, '', 'danger', 0, 1, ?)
+                            """,
+                            ("ویندسکرایب پرو", now),
+                        )
+                        target_cat_id = int(cat_cur.lastrowid)
 
-        cur = await self.conn.execute(
-            """
-            INSERT INTO plans(
-                category_id, name, description, price, duration_days,
-                max_2fa_requests, button_style, sort_order, is_active, created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-            """,
-            (
-                category_id,
-                name.strip(),
-                description.strip(),
-                price,
-                duration_days,
-                max_2fa_requests,
-                button_style.strip(),
-                int(sort_order),
-                utc_now_iso(),
-            ),
-        )
-        return int(cur.lastrowid)
+                cur = await self.conn.execute(
+                    """
+                    INSERT INTO plans(
+                        category_id, name, description, price, duration_days,
+                        max_2fa_requests, button_style, sort_order, is_active, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (
+                        target_cat_id,
+                        name.strip(),
+                        description.strip(),
+                        price,
+                        duration_days,
+                        max_2fa_requests,
+                        button_style.strip(),
+                        int(sort_order),
+                        now,
+                    ),
+                )
+                plan_id = int(cur.lastrowid)
+                await self.conn.execute("COMMIT")
+                return plan_id
+            except Exception:
+                if self.conn.in_transaction:
+                    await self.conn.execute("ROLLBACK")
+                raise
 
     async def get_plan(self, plan_id: int) -> dict[str, Any] | None:
-        async with self.conn.execute(
-            """
-            SELECT p.*,
-                   c.name AS category_name,
-                   c.is_active AS category_is_active,
-                   COUNT(o.id) AS sold_count
-            FROM plans p
-            LEFT JOIN categories c ON c.id = p.category_id
-            LEFT JOIN orders o ON o.plan_id = p.id
-            WHERE p.id = ?
-            GROUP BY p.id
-            """,
-            (plan_id,),
-        ) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        async with self._tx_lock:
+            async with self.conn.execute(
+                """
+                SELECT p.*,
+                       c.name AS category_name,
+                       c.is_active AS category_is_active,
+                       COUNT(o.id) AS sold_count
+                FROM plans p
+                LEFT JOIN categories c ON c.id = p.category_id
+                LEFT JOIN orders o ON o.plan_id = p.id
+                WHERE p.id = ?
+                GROUP BY p.id
+                """,
+                (plan_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def list_plans(
         self, *, active_only: bool = False, category_id: int | None = None
@@ -608,22 +688,23 @@ class Database:
             clauses.append("p.category_id = ?")
             params.append(category_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        async with self.conn.execute(
-            f"""
-            SELECT p.*,
-                   c.name AS category_name,
-                   COUNT(o.id) AS sold_count
-            FROM plans p
-            LEFT JOIN categories c ON c.id = p.category_id
-            LEFT JOIN orders o ON o.plan_id = p.id
-            {where}
-            GROUP BY p.id
-            ORDER BY p.sort_order ASC, p.price ASC, p.id ASC
-            """,
-            params,
-        ) as cur:
-            rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+        async with self._tx_lock:
+            async with self.conn.execute(
+                f"""
+                SELECT p.*,
+                       c.name AS category_name,
+                       COUNT(o.id) AS sold_count
+                FROM plans p
+                LEFT JOIN categories c ON c.id = p.category_id
+                LEFT JOIN orders o ON o.plan_id = p.id
+                {where}
+                GROUP BY p.id
+                ORDER BY p.sort_order ASC, p.price ASC, p.id ASC
+                """,
+                params,
+            ) as cur:
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
 
     async def update_plan_field(self, plan_id: int, field: str, value: Any) -> bool:
         allowed = {
@@ -639,29 +720,40 @@ class Database:
         }
         if field not in allowed:
             raise ValueError(f"Unsupported field: {field}")
-        cur = await self.conn.execute(
-            f"UPDATE plans SET {field} = ? WHERE id = ?", (value, plan_id)
-        )
-        return cur.rowcount > 0
+        async with self._tx_lock:
+            cur = await self.conn.execute(
+                f"UPDATE plans SET {field} = ? WHERE id = ?", (value, plan_id)
+            )
+            return cur.rowcount > 0
 
     async def delete_plan(self, plan_id: int) -> tuple[bool, str]:
-        async with self.conn.execute(
-            "SELECT COUNT(*) AS cnt FROM orders WHERE plan_id = ?", (plan_id,)
-        ) as cur:
-            orders_cnt = int((await cur.fetchone())["cnt"])
-        if orders_cnt > 0:
-            return False, "این پلن دارای سفارش ثبت‌شده است و قابل حذف نیست؛ می‌توانید آن را غیرفعال کنید."
+        async with self._tx_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                async with self.conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM orders WHERE plan_id = ?", (plan_id,)
+                ) as cur:
+                    orders_cnt = int((await cur.fetchone())["cnt"])
+                if orders_cnt > 0:
+                    await self.conn.execute("ROLLBACK")
+                    return False, "این پلن دارای سفارش ثبت‌شده است و قابل حذف نیست؛ می‌توانید آن را غیرفعال کنید."
 
-        cur = await self.conn.execute("DELETE FROM plans WHERE id = ?", (plan_id,))
-        return (cur.rowcount > 0, "پلن حذف شد." if cur.rowcount > 0 else "پلن یافت نشد.")
+                cur = await self.conn.execute("DELETE FROM plans WHERE id = ?", (plan_id,))
+                await self.conn.execute("COMMIT")
+                return (cur.rowcount > 0, "پلن حذف شد." if cur.rowcount > 0 else "پلن یافت نشد.")
+            except Exception:
+                if self.conn.in_transaction:
+                    await self.conn.execute("ROLLBACK")
+                raise
 
     # ---------- Accounts (Global Unlimited Pool) ----------
 
     async def count_active_accounts(self) -> int:
-        async with self.conn.execute(
-            "SELECT COUNT(*) AS cnt FROM accounts WHERE is_active = 1"
-        ) as cur:
-            return int((await cur.fetchone())["cnt"])
+        async with self._tx_lock:
+            async with self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM accounts WHERE is_active = 1"
+            ) as cur:
+                return int((await cur.fetchone())["cnt"])
 
     async def add_account(
         self,
@@ -670,77 +762,193 @@ class Database:
         totp_secret: str | None = None,
         notes: str = "",
     ) -> int:
-        cur = await self.conn.execute(
-            """
-            INSERT INTO accounts(username, password, totp_secret, used_count, notes, is_active, created_at)
-            VALUES (?, ?, ?, 0, ?, 1, ?)
-            """,
-            (
-                username.strip(),
-                password.strip(),
-                totp_secret.strip() if totp_secret else None,
-                notes.strip(),
-                utc_now_iso(),
-            ),
-        )
-        return int(cur.lastrowid)
+        async with self._tx_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO accounts(username, password, totp_secret, used_count, notes, is_active, created_at)
+                VALUES (?, ?, ?, 0, ?, 1, ?)
+                """,
+                (
+                    username.strip(),
+                    password.strip(),
+                    totp_secret.strip() if totp_secret else None,
+                    notes.strip(),
+                    utc_now_iso(),
+                ),
+            )
+            return int(cur.lastrowid)
 
     async def list_accounts(self, limit: int = 20, offset: int = 0) -> list[dict[str, Any]]:
-        async with self.conn.execute(
-            """
-            SELECT *
-            FROM accounts
-            ORDER BY id DESC
-            LIMIT ? OFFSET ?
-            """,
-            (limit, offset),
-        ) as cur:
-            rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+        async with self._tx_lock:
+            async with self.conn.execute(
+                """
+                SELECT *
+                FROM accounts
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ) as cur:
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
 
     async def get_account(self, account_id: int) -> dict[str, Any] | None:
-        async with self.conn.execute(
-            "SELECT * FROM accounts WHERE id = ?",
-            (account_id,),
-        ) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        async with self._tx_lock:
+            async with self.conn.execute(
+                "SELECT * FROM accounts WHERE id = ?",
+                (account_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def toggle_account(self, account_id: int) -> bool | None:
-        acc = await self.get_account(account_id)
-        if not acc:
-            return None
-        new_state = 0 if acc["is_active"] else 1
-        await self.conn.execute(
-            "UPDATE accounts SET is_active = ? WHERE id = ?", (new_state, account_id)
-        )
-        return bool(new_state)
+        async with self._tx_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                async with self.conn.execute(
+                    "SELECT is_active FROM accounts WHERE id = ?", (account_id,)
+                ) as cur:
+                    row = await cur.fetchone()
+                if not row:
+                    await self.conn.execute("ROLLBACK")
+                    return None
+                new_state = 0 if row["is_active"] else 1
+                await self.conn.execute(
+                    "UPDATE accounts SET is_active = ? WHERE id = ?", (new_state, account_id)
+                )
+                await self.conn.execute("COMMIT")
+                return bool(new_state)
+            except Exception:
+                if self.conn.in_transaction:
+                    await self.conn.execute("ROLLBACK")
+                raise
 
     async def update_account_totp(self, account_id: int, totp_secret: str | None) -> bool:
-        cur = await self.conn.execute(
-            "UPDATE accounts SET totp_secret = ? WHERE id = ?",
-            (totp_secret.strip() if totp_secret else None, account_id),
-        )
-        return cur.rowcount > 0
+        async with self._tx_lock:
+            cur = await self.conn.execute(
+                "UPDATE accounts SET totp_secret = ? WHERE id = ?",
+                (totp_secret.strip() if totp_secret else None, account_id),
+            )
+            return cur.rowcount > 0
 
     async def delete_account(self, account_id: int) -> tuple[bool, str]:
-        async with self.conn.execute(
-            "SELECT COUNT(*) AS cnt FROM orders WHERE account_id = ?", (account_id,)
-        ) as cur:
-            orders_cnt = int((await cur.fetchone())["cnt"])
-        if orders_cnt > 0:
-            return False, "این اکانت قبلاً فروخته شده و قابل حذف نیست؛ می‌توانید آن را غیرفعال کنید."
+        async with self._tx_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                async with self.conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM orders WHERE account_id = ?", (account_id,)
+                ) as cur:
+                    orders_cnt = int((await cur.fetchone())["cnt"])
+                if orders_cnt > 0:
+                    await self.conn.execute("ROLLBACK")
+                    return False, "این اکانت قبلاً فروخته شده و قابل حذف نیست؛ می‌توانید آن را غیرفعال کنید."
 
-        cur = await self.conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-        return (cur.rowcount > 0, "اکانت حذف شد." if cur.rowcount > 0 else "اکانت یافت نشد.")
+                cur = await self.conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+                await self.conn.execute("COMMIT")
+                return (cur.rowcount > 0, "اکانت حذف شد." if cur.rowcount > 0 else "اکانت یافت نشد.")
+            except Exception:
+                if self.conn.in_transaction:
+                    await self.conn.execute("ROLLBACK")
+                raise
 
     # ---------- Orders & Purchases ----------
 
-    async def purchase_plan(self, user_id: int, plan_id: int) -> PurchaseResult:
+    async def create_purchase_token(
+        self, user_id: int, plan_id: int, ttl_seconds: int = 900
+    ) -> str:
+        """Issue a one-time cryptographic token bound to a user and plan."""
+        now = utc_now_iso()
+        expires_at = utc_after_iso(ttl_seconds)
+        prune_before = utc_after_iso(-86400)
+        token = secrets.token_hex(16)
+        async with self._tx_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                await self.conn.execute(
+                    "DELETE FROM purchase_tokens WHERE created_at < ?",
+                    (prune_before,),
+                )
+                await self.conn.execute(
+                    """
+                    INSERT INTO purchase_tokens(token, user_id, plan_id, used_at, order_id, expires_at, created_at)
+                    VALUES (?, ?, ?, NULL, NULL, ?, ?)
+                    """,
+                    (token, user_id, plan_id, expires_at, now),
+                )
+                await self.conn.execute("COMMIT")
+            except Exception:
+                if self.conn.in_transaction:
+                    await self.conn.execute("ROLLBACK")
+                raise
+        return token
+
+    async def purchase_plan(
+        self,
+        user_id: int,
+        purchase_token: str,
+        *,
+        plan_id: int | None = None,
+    ) -> PurchaseResult:
+        token = (purchase_token or "").strip() if isinstance(purchase_token, str) else ""
+        if not token:
+            raise PurchaseError(
+                "invalid_token",
+                "شناسه تایید خرید نامعتبر است. لطفاً دوباره محصول را انتخاب کنید.",
+            )
+
         now = utc_now_iso()
         async with self._tx_lock:
             await self.conn.execute("BEGIN IMMEDIATE")
             try:
+                async with self.conn.execute(
+                    "SELECT token, user_id, plan_id, used_at, expires_at FROM purchase_tokens WHERE token = ?",
+                    (token,),
+                ) as cur:
+                    token_row = await cur.fetchone()
+                if not token_row:
+                    await self.conn.execute("ROLLBACK")
+                    raise PurchaseError(
+                        "invalid_token",
+                        "این تایید خرید نامعتبر یا منقضی شده است. لطفاً دوباره محصول را از منوی خرید انتخاب کنید.",
+                    )
+
+                token_plan_id = int(token_row["plan_id"])
+                if int(token_row["user_id"]) != user_id or (
+                    plan_id is not None and token_plan_id != plan_id
+                ):
+                    await self.conn.execute("ROLLBACK")
+                    raise PurchaseError(
+                        "invalid_token",
+                        "این تایید خرید متعلق به شما یا این محصول نیست.",
+                    )
+                if token_row["used_at"] is not None:
+                    await self.conn.execute("ROLLBACK")
+                    raise PurchaseError(
+                        "duplicate_purchase",
+                        "این سفارش قبلاً ثبت شده است. لطفاً بخش «📦 سفارش‌های من» را بررسی کنید.",
+                    )
+                if str(token_row["expires_at"]) < now:
+                    await self.conn.execute("ROLLBACK")
+                    raise PurchaseError(
+                        "token_expired",
+                        "مهلت تایید این خرید به پایان رسیده است. لطفاً دوباره محصول را انتخاب کنید.",
+                    )
+
+                claim_cur = await self.conn.execute(
+                    """
+                    UPDATE purchase_tokens
+                    SET used_at = ?
+                    WHERE token = ? AND user_id = ? AND plan_id = ? AND used_at IS NULL
+                    """,
+                    (now, token, user_id, token_plan_id),
+                )
+                if claim_cur.rowcount != 1:
+                    await self.conn.execute("ROLLBACK")
+                    raise PurchaseError(
+                        "duplicate_purchase",
+                        "این سفارش قبلاً ثبت شده است. لطفاً بخش «📦 سفارش‌های من» را بررسی کنید.",
+                    )
+
                 async with self.conn.execute(
                     "SELECT is_blocked, balance FROM users WHERE user_id = ?", (user_id,)
                 ) as cur:
@@ -761,7 +969,7 @@ class Database:
                     LEFT JOIN categories c ON c.id = p.category_id
                     WHERE p.id = ?
                     """,
-                    (plan_id,),
+                    (token_plan_id,),
                 ) as cur:
                     plan_row = await cur.fetchone()
                 if (
@@ -818,21 +1026,26 @@ class Database:
                     """
                     INSERT INTO orders(
                         user_id, plan_id, account_id, plan_name, price_paid,
-                        max_2fa_requests, used_2fa_requests, status, created_at
+                        max_2fa_requests, used_2fa_requests, purchase_token, status, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, 0, 'delivered', ?)
+                    VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'delivered', ?)
                     """,
                     (
                         user_id,
-                        plan_id,
+                        token_plan_id,
                         int(acc_row["id"]),
                         str(display_name),
                         price,
                         int(plan_row["max_2fa_requests"]),
+                        token,
                         now,
                     ),
                 )
                 order_id = int(order_cur.lastrowid)
+                await self.conn.execute(
+                    "UPDATE purchase_tokens SET order_id = ? WHERE token = ?",
+                    (order_id, token),
+                )
                 await self.conn.execute(
                     "INSERT INTO wallet_logs(user_id, delta, reason, actor_id, created_at) "
                     "VALUES (?, ?, ?, ?, ?)",
@@ -859,35 +1072,37 @@ class Database:
                 raise
 
     async def get_user_orders(self, user_id: int, limit: int = 20) -> list[dict[str, Any]]:
-        async with self.conn.execute(
-            """
-            SELECT o.*, a.username, a.password,
-                   CASE WHEN a.totp_secret IS NOT NULL AND a.totp_secret != '' THEN 1 ELSE 0 END AS has_totp
-            FROM orders o
-            JOIN accounts a ON a.id = o.account_id
-            WHERE o.user_id = ?
-            ORDER BY o.id DESC
-            LIMIT ?
-            """,
-            (user_id, limit),
-        ) as cur:
-            rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+        async with self._tx_lock:
+            async with self.conn.execute(
+                """
+                SELECT o.*, a.username, a.password,
+                       CASE WHEN a.totp_secret IS NOT NULL AND a.totp_secret != '' THEN 1 ELSE 0 END AS has_totp
+                FROM orders o
+                JOIN accounts a ON a.id = o.account_id
+                WHERE o.user_id = ?
+                ORDER BY o.id DESC
+                LIMIT ?
+                """,
+                (user_id, limit),
+            ) as cur:
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
 
     async def get_order_details(self, order_id: int) -> dict[str, Any] | None:
-        async with self.conn.execute(
-            """
-            SELECT o.*, a.username, a.password, a.totp_secret, a.is_active AS account_active,
-                   u.full_name AS user_full_name, u.username AS user_username
-            FROM orders o
-            JOIN accounts a ON a.id = o.account_id
-            JOIN users u ON u.user_id = o.user_id
-            WHERE o.id = ?
-            """,
-            (order_id,),
-        ) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        async with self._tx_lock:
+            async with self.conn.execute(
+                """
+                SELECT o.*, a.username, a.password, a.totp_secret, a.is_active AS account_active,
+                       u.full_name AS user_full_name, u.username AS user_username
+                FROM orders o
+                JOIN accounts a ON a.id = o.account_id
+                JOIN users u ON u.user_id = o.user_id
+                WHERE o.id = ?
+                """,
+                (order_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     # ---------- 2FA Requests ----------
 
@@ -990,39 +1205,41 @@ class Database:
                 raise
 
     async def get_twofa_request(self, request_id: int) -> dict[str, Any] | None:
-        async with self.conn.execute(
-            """
-            SELECT r.*, o.plan_name, o.max_2fa_requests, o.used_2fa_requests,
-                   a.username AS account_username,
-                   u.full_name AS user_full_name, u.username AS user_username
-            FROM twofa_requests r
-            JOIN orders o ON o.id = r.order_id
-            JOIN accounts a ON a.id = r.account_id
-            JOIN users u ON u.user_id = r.user_id
-            WHERE r.id = ?
-            """,
-            (request_id,),
-        ) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        async with self._tx_lock:
+            async with self.conn.execute(
+                """
+                SELECT r.*, o.plan_name, o.max_2fa_requests, o.used_2fa_requests,
+                       a.username AS account_username,
+                       u.full_name AS user_full_name, u.username AS user_username
+                FROM twofa_requests r
+                JOIN orders o ON o.id = r.order_id
+                JOIN accounts a ON a.id = r.account_id
+                JOIN users u ON u.user_id = r.user_id
+                WHERE r.id = ?
+                """,
+                (request_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def list_pending_2fa_requests(self, limit: int = 20) -> list[dict[str, Any]]:
-        async with self.conn.execute(
-            """
-            SELECT r.*, o.plan_name, a.username AS account_username,
-                   u.full_name AS user_full_name, u.username AS user_username
-            FROM twofa_requests r
-            JOIN orders o ON o.id = r.order_id
-            JOIN accounts a ON a.id = r.account_id
-            JOIN users u ON u.user_id = r.user_id
-            WHERE r.status = 'pending' AND r.mode = 'manual'
-            ORDER BY r.created_at ASC
-            LIMIT ?
-            """,
-            (limit,),
-        ) as cur:
-            rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+        async with self._tx_lock:
+            async with self.conn.execute(
+                """
+                SELECT r.*, o.plan_name, a.username AS account_username,
+                       u.full_name AS user_full_name, u.username AS user_username
+                FROM twofa_requests r
+                JOIN orders o ON o.id = r.order_id
+                JOIN accounts a ON a.id = r.account_id
+                JOIN users u ON u.user_id = r.user_id
+                WHERE r.status = 'pending' AND r.mode = 'manual'
+                ORDER BY r.created_at ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ) as cur:
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
 
     async def answer_2fa_request(
         self, request_id: int, code: str, admin_id: int
@@ -1094,42 +1311,45 @@ class Database:
         receipt_type: str = "photo",
         user_note: str = "",
     ) -> int:
-        cur = await self.conn.execute(
-            """
-            INSERT INTO topups(user_id, amount, receipt_file_id, receipt_type, user_note, status, created_at)
-            VALUES (?, ?, ?, ?, ?, 'pending', ?)
-            """,
-            (user_id, amount, receipt_file_id, receipt_type, user_note.strip(), utc_now_iso()),
-        )
-        return int(cur.lastrowid)
+        async with self._tx_lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO topups(user_id, amount, receipt_file_id, receipt_type, user_note, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (user_id, amount, receipt_file_id, receipt_type, user_note.strip(), utc_now_iso()),
+            )
+            return int(cur.lastrowid)
 
     async def get_topup(self, topup_id: int) -> dict[str, Any] | None:
-        async with self.conn.execute(
-            """
-            SELECT t.*, u.full_name AS user_full_name, u.username AS user_username, u.balance AS user_balance
-            FROM topups t
-            JOIN users u ON u.user_id = t.user_id
-            WHERE t.id = ?
-            """,
-            (topup_id,),
-        ) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        async with self._tx_lock:
+            async with self.conn.execute(
+                """
+                SELECT t.*, u.full_name AS user_full_name, u.username AS user_username, u.balance AS user_balance
+                FROM topups t
+                JOIN users u ON u.user_id = t.user_id
+                WHERE t.id = ?
+                """,
+                (topup_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def list_pending_topups(self, limit: int = 20) -> list[dict[str, Any]]:
-        async with self.conn.execute(
-            """
-            SELECT t.*, u.full_name AS user_full_name, u.username AS user_username
-            FROM topups t
-            JOIN users u ON u.user_id = t.user_id
-            WHERE t.status = 'pending'
-            ORDER BY t.created_at ASC
-            LIMIT ?
-            """,
-            (limit,),
-        ) as cur:
-            rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+        async with self._tx_lock:
+            async with self.conn.execute(
+                """
+                SELECT t.*, u.full_name AS user_full_name, u.username AS user_username
+                FROM topups t
+                JOIN users u ON u.user_id = t.user_id
+                WHERE t.status = 'pending'
+                ORDER BY t.created_at ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ) as cur:
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
 
     async def approve_topup(self, topup_id: int, admin_id: int) -> dict[str, Any] | None:
         now = utc_now_iso()
@@ -1213,7 +1433,8 @@ class Database:
             "active_accounts": "SELECT COUNT(*) AS v FROM accounts WHERE is_active = 1",
             "total_accounts": "SELECT COUNT(*) AS v FROM accounts",
         }
-        for key, sql in queries.items():
-            async with self.conn.execute(sql) as cur:
-                stats[key] = int((await cur.fetchone())["v"])
+        async with self._tx_lock:
+            for key, sql in queries.items():
+                async with self.conn.execute(sql) as cur:
+                    stats[key] = int((await cur.fetchone())["v"])
         return stats

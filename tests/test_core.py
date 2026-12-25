@@ -109,14 +109,17 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(totp_acc, manual_acc)
 
         # Concurrent purchases across DIFFERENT plans distribute evenly from the global pool
+        t1 = await self.db.create_purchase_token(201, plan1)
+        t2 = await self.db.create_purchase_token(202, plan2)
         res1, res2 = await asyncio.gather(
-            self.db.purchase_plan(201, plan1),
-            self.db.purchase_plan(202, plan2),
+            self.db.purchase_plan(201, t1),
+            self.db.purchase_plan(202, t2),
         )
         self.assertNotEqual(res1.username, res2.username)
 
-        # Third purchase MUST succeed (no capacity limit!)
-        res3 = await self.db.purchase_plan(201, plan1)
+        # Third purchase MUST succeed (no capacity limit!) with a fresh token
+        t3 = await self.db.create_purchase_token(201, plan1)
+        res3 = await self.db.purchase_plan(201, t3)
         self.assertIn(res3.username, ("totp_user", "manual_user"))
 
         # Check sold_count per plan is tracked properly
@@ -165,10 +168,16 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         plan2 = await self.db.create_plan(name="Plan B", price=80000, duration_days=60)
         acc_id = await self.db.add_account("single_full_acc", "pw")
 
-        # Same single account can be sold repeatedly across different plans
-        r1 = await self.db.purchase_plan(301, plan1)
-        r2 = await self.db.purchase_plan(301, plan2)
-        r3 = await self.db.purchase_plan(301, plan1)
+        # Same single account can be sold repeatedly across different plans (distinct tokens)
+        r1 = await self.db.purchase_plan(
+            301, await self.db.create_purchase_token(301, plan1)
+        )
+        r2 = await self.db.purchase_plan(
+            301, await self.db.create_purchase_token(301, plan2)
+        )
+        r3 = await self.db.purchase_plan(
+            301, await self.db.create_purchase_token(301, plan1)
+        )
         self.assertEqual((r1.username, r2.username, r3.username), ("single_full_acc",) * 3)
 
         acc = await self.db.get_account(acc_id)
@@ -178,7 +187,9 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.db.toggle_account(acc_id)
         self.assertEqual(await self.db.count_active_accounts(), 0)
         with self.assertRaises(PurchaseError) as ctx:
-            await self.db.purchase_plan(301, plan1)
+            await self.db.purchase_plan(
+                301, await self.db.create_purchase_token(301, plan1)
+            )
         self.assertEqual(ctx.exception.code, "out_of_stock")
 
     async def test_legacy_accounts_migration_preserves_orders(self) -> None:
@@ -243,8 +254,14 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(order["username"], "legacy_acc")
 
                 # Previously maxed-out account (used_count=1, old max_uses=1) can now be sold again!
-                res = await migrated_db.purchase_plan(1, 1)
+                res = await migrated_db.purchase_plan(
+                    1, await migrated_db.create_purchase_token(1, 1)
+                )
                 self.assertEqual(res.username, "legacy_acc")
+
+                async with migrated_db.conn.execute("PRAGMA table_info(orders)") as cur:
+                    order_cols = {row["name"] for row in await cur.fetchall()}
+                self.assertIn("purchase_token", order_cols)
 
                 async with migrated_db.conn.execute("PRAGMA foreign_key_check") as cur:
                     fk_errors = await cur.fetchall()
@@ -262,9 +279,246 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         plan_id = await self.db.create_plan(name="Expensive", price=100000)
         await self.db.add_account("acc", "pw")
 
+        token = await self.db.create_purchase_token(401, plan_id)
         with self.assertRaises(PurchaseError) as ctx:
-            await self.db.purchase_plan(401, plan_id)
+            await self.db.purchase_plan(401, token)
         self.assertEqual(ctx.exception.code, "insufficient_balance")
+
+    async def test_one_time_purchase_token_prevents_double_purchase(self) -> None:
+        import sqlite3
+        from unittest.mock import AsyncMock, MagicMock
+
+        from handlers.user import cb_plan_buy, cb_plan_view
+        from keyboards.user_kb import plan_detail_kb
+
+        await self.db.upsert_user(601, "buyer1", "Buyer 1")
+        await self.db.upsert_user(602, "buyer2", "Buyer 2")
+        await self.db.adjust_balance(601, 500000, "topup", actor_id=1)
+        await self.db.adjust_balance(602, 500000, "topup", actor_id=1)
+        acc_id = await self.db.add_account("ws_sec", "pw_sec")
+        plan1 = await self.db.create_plan(name="Plan 1", price=100000)
+        plan2 = await self.db.create_plan(name="Plan 2", price=150000)
+        unused_plan = await self.db.create_plan(name="Unused Plan", price=50000)
+
+        # 1. Keyboard fails closed without token and stays <= 64 bytes with token
+        with self.assertRaises(ValueError):
+            plan_detail_kb(plan1, category_id=None, in_stock=True, can_afford=True)
+
+        token_kb = await self.db.create_purchase_token(601, plan1)
+        kb = plan_detail_kb(
+            plan1,
+            category_id=None,
+            in_stock=True,
+            can_afford=True,
+            purchase_token=token_kb,
+        )
+        cb_data = kb.inline_keyboard[0][0].callback_data
+        self.assertEqual(cb_data, f"plan:buy:{token_kb}")
+        self.assertLessEqual(len(cb_data.encode("utf-8")), 64)
+
+        # 2. Five concurrent purchase attempts with the SAME token -> exactly 1 succeeds
+        results = await asyncio.gather(
+            *[self.db.purchase_plan(601, token_kb) for _ in range(5)],
+            return_exceptions=True,
+        )
+        successes = [r for r in results if not isinstance(r, BaseException)]
+        failures = [r for r in results if isinstance(r, PurchaseError)]
+        self.assertEqual(len(successes), 1)
+        self.assertEqual(len(failures), 4)
+        self.assertTrue(all(f.code == "duplicate_purchase" for f in failures))
+
+        # Balance deducted once, 1 order, 1 wallet debit, 1 account use
+        self.assertEqual((await self.db.get_user(601))["balance"], 400000)
+        self.assertEqual(len(await self.db.get_user_orders(601)), 1)
+        self.assertEqual((await self.db.get_account(acc_id))["used_count"], 1)
+        async with self.db.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM wallet_logs WHERE user_id = 601 AND delta < 0"
+        ) as cur:
+            self.assertEqual(int((await cur.fetchone())["cnt"]), 1)
+
+        # 3. Sequential replay of already-used token is rejected
+        with self.assertRaises(PurchaseError) as ctx_dup:
+            await self.db.purchase_plan(601, token_kb)
+        self.assertEqual(ctx_dup.exception.code, "duplicate_purchase")
+
+        # 4. Concurrent double-click at handler layer (cb_plan_buy) charges only once
+        view_cb = MagicMock()
+        view_cb.data = f"plan:view:{plan1}"
+        view_cb.from_user.id = 601
+        view_cb.from_user.username = "buyer1"
+        view_cb.from_user.full_name = "Buyer 1"
+        view_cb.answer = AsyncMock()
+        view_cb.message.edit_text = AsyncMock()
+        await cb_plan_view(view_cb, self.db)
+        issued_markup = view_cb.message.edit_text.call_args.kwargs["reply_markup"]
+        issued_cb_data = issued_markup.inline_keyboard[0][0].callback_data
+
+        def make_buy_cb() -> MagicMock:
+            m = MagicMock()
+            m.data = issued_cb_data
+            m.from_user.id = 601
+            m.from_user.username = "buyer1"
+            m.from_user.full_name = "Buyer 1"
+            m.answer = AsyncMock()
+            m.message.edit_text = AsyncMock()
+            m.message.answer = AsyncMock()
+            return m
+
+        buy_cb1, buy_cb2 = make_buy_cb(), make_buy_cb()
+        await asyncio.gather(
+            cb_plan_buy(buy_cb1, self.db),
+            cb_plan_buy(buy_cb2, self.db),
+        )
+        self.assertEqual((await self.db.get_user(601))["balance"], 300000)
+        self.assertEqual(len(await self.db.get_user_orders(601)), 2)
+        alerts = [
+            cb.answer.call_args
+            for cb in (buy_cb1, buy_cb2)
+            if cb.answer.call_args.kwargs.get("show_alert")
+        ]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("قبلاً ثبت شده", alerts[0].args[0])
+
+        # 5. Cross-user reuse, wrong plan_id, legacy numeric id, empty & expired tokens rejected
+        token_601_p1 = await self.db.create_purchase_token(601, plan1)
+        with self.assertRaises(PurchaseError) as ctx_user:
+            await self.db.purchase_plan(602, token_601_p1)
+        self.assertEqual(ctx_user.exception.code, "invalid_token")
+
+        with self.assertRaises(PurchaseError) as ctx_plan:
+            await self.db.purchase_plan(601, token_601_p1, plan_id=plan2)
+        self.assertEqual(ctx_plan.exception.code, "invalid_token")
+
+        for bad_token in ("", "   ", str(plan1)):
+            with self.assertRaises(PurchaseError) as ctx_bad:
+                await self.db.purchase_plan(601, bad_token)
+            self.assertEqual(ctx_bad.exception.code, "invalid_token")
+
+        expired_token = await self.db.create_purchase_token(601, plan1, ttl_seconds=-1)
+        with self.assertRaises(PurchaseError) as ctx_exp:
+            await self.db.purchase_plan(601, expired_token)
+        self.assertEqual(ctx_exp.exception.code, "token_expired")
+
+        # Legacy button callback (plan:buy:1) through handler returns alert safely
+        legacy_cb = make_buy_cb()
+        legacy_cb.data = f"plan:buy:{plan1}"
+        await cb_plan_buy(legacy_cb, self.db)
+        self.assertTrue(legacy_cb.answer.call_args.kwargs.get("show_alert"))
+
+        # 6. DB-level UNIQUE index rejects duplicate orders.purchase_token directly
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.db.conn.execute(
+                """
+                INSERT INTO orders(
+                    user_id, plan_id, account_id, plan_name, price_paid,
+                    max_2fa_requests, used_2fa_requests, purchase_token, status, created_at
+                )
+                VALUES (601, ?, ?, 'Dup', 100000, 0, 0, ?, 'delivered', '2026-01-01T00:00:00+00:00')
+                """,
+                (plan1, acc_id, token_kb),
+            )
+
+        # 7. Failed purchase (insufficient balance) rolls back token claim so retry after top-up works
+        await self.db.upsert_user(603, "buyer3", "Buyer 3")
+        t_retry = await self.db.create_purchase_token(603, plan1)
+        with self.assertRaises(PurchaseError) as ctx_bal:
+            await self.db.purchase_plan(603, t_retry)
+        self.assertEqual(ctx_bal.exception.code, "insufficient_balance")
+        await self.db.adjust_balance(603, 100000, "topup", actor_id=1)
+        ok_retry = await self.db.purchase_plan(603, t_retry)
+        self.assertEqual(ok_retry.new_balance, 0)
+        with self.assertRaises(PurchaseError) as ctx_retry_dup:
+            await self.db.purchase_plan(603, t_retry)
+        self.assertEqual(ctx_retry_dup.exception.code, "duplicate_purchase")
+
+        # 8. Unused purchase token does not prevent deleting an unused plan
+        await self.db.create_purchase_token(601, unused_plan)
+        deleted_ok, _ = await self.db.delete_plan(unused_plan)
+        self.assertTrue(deleted_ok)
+
+    async def test_concurrent_writes_survive_purchase_rollback(self) -> None:
+        """Regression test: writes running concurrently with rolling-back purchases must never be lost."""
+        await self.db.upsert_user(701, "broke", "Broke Buyer")
+        await self.db.add_account("pool_acc", "pw")
+        plan_id = await self.db.create_plan(name="Expensive", price=200000)
+
+        # Issue failing purchase tokens (user 701 has 0 balance -> guaranteed ROLLBACK)
+        fail_tokens = [
+            await self.db.create_purchase_token(701, plan_id) for _ in range(15)
+        ]
+
+        async def failing_purchase(tok: str) -> str:
+            with self.assertRaises(PurchaseError) as ctx:
+                await self.db.purchase_plan(701, tok)
+            return ctx.exception.code
+
+        async def do_topup(i: int) -> int:
+            return await self.db.create_topup(701, 100000 + i, f"file_{i}", "photo", f"note_{i}")
+
+        async def do_upsert_user(i: int) -> dict:
+            return await self.db.upsert_user(800 + i, f"user_{i}", f"User {i}")
+
+        # Run rolling-back purchases concurrently with top-ups, user upserts, settings, accounts, and stats
+        tasks = [
+            *[failing_purchase(tok) for tok in fail_tokens],
+            *[do_topup(i) for i in range(15)],
+            *[do_upsert_user(i) for i in range(15)],
+            self.db.set_setting("support_username", "@concurrent_ok"),
+            self.db.add_account("conc_acc", "pw"),
+            self.db.create_plan(name="AutoCatPlan", price=50000, category_id=None),
+            self.db.get_stats(),
+        ]
+        results = await asyncio.gather(*tasks)
+
+        topup_ids = results[15:30]
+        # Every single returned topup_id MUST exist in the database
+        for tid in topup_ids:
+            row = await self.db.get_topup(tid)
+            self.assertIsNotNone(row, f"Top-up #{tid} vanished after concurrent rollback!")
+
+        # Every single upserted user MUST exist in the database
+        for i in range(15):
+            u = await self.db.get_user(800 + i)
+            self.assertIsNotNone(u, f"User {800 + i} vanished after concurrent rollback!")
+
+        self.assertEqual(await self.db.get_setting("support_username"), "@concurrent_ok")
+        self.assertEqual(await self.db.count_active_accounts(), 2)
+        self.assertEqual((await self.db.get_stats())["orders_count"], 0)
+
+    async def test_all_database_public_methods_use_tx_lock(self) -> None:
+        """Ensure every public async Database method acquires _tx_lock or delegates cleanly."""
+        import ast
+        from pathlib import Path
+
+        source = Path("db/database.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        db_cls = next(
+            n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Database"
+        )
+        exempt = {"connect", "close", "find_user"}
+        missing: list[str] = []
+        for node in db_cls.body:
+            if not isinstance(node, ast.AsyncFunctionDef):
+                continue
+            if node.name.startswith("_") or node.name in exempt:
+                continue
+            uses_lock = any(
+                isinstance(sub, ast.AsyncWith)
+                and any(
+                    isinstance(item.context_expr, ast.Attribute)
+                    and item.context_expr.attr == "_tx_lock"
+                    for item in sub.items
+                )
+                for sub in ast.walk(node)
+            )
+            if not uses_lock:
+                missing.append(node.name)
+        self.assertEqual(missing, [], f"Database methods missing _tx_lock: {missing}")
+
+        # Verify find_user works for both numeric ID and username without deadlock
+        await self.db.upsert_user(901, "NoDeadlock", "Test User")
+        self.assertIsNotNone(await self.db.find_user("901"))
+        self.assertIsNotNone(await self.db.find_user("@nodeadlock"))
 
     async def test_categories_variants_and_order_name(self) -> None:
         from keyboards.user_kb import (
@@ -299,7 +553,9 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok_empty)
 
         # Purchase includes category name in order display name
-        res = await self.db.purchase_plan(501, p1)
+        res = await self.db.purchase_plan(
+            501, await self.db.create_purchase_token(501, p1)
+        )
         self.assertEqual(res.plan_name, "ویندسکرایب یکماهه قانونی — تک کاربر")
 
         # Verify keyboard layouts & RTL order
@@ -347,7 +603,12 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan_list_backs[0].callback_data, "cat:list")
 
         # plan_detail_kb: only 1 back button -> cat:view:{cat1}
-        detail_kb = plan_detail_kb(p1, category_id=cat1, in_stock=True, can_afford=False)
+        detail_kb = plan_detail_kb(
+            p1,
+            category_id=cat1,
+            in_stock=True,
+            can_afford=False,
+        )
         detail_backs = [
             b for row in detail_kb.inline_keyboard for b in row if "بازگشت" in b.text
         ]
@@ -434,7 +695,9 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         # Deactivating parent category blocks purchase of its variants
         await self.db.update_category_field(cat1, "is_active", 0)
         with self.assertRaises(PurchaseError) as ctx:
-            await self.db.purchase_plan(501, p1)
+            await self.db.purchase_plan(
+                501, await self.db.create_purchase_token(501, p1)
+            )
         self.assertEqual(ctx.exception.code, "plan_unavailable")
 
 
