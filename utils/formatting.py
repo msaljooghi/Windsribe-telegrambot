@@ -52,6 +52,19 @@ def user_display_html(user_id: int, full_name: str, username: str | None = None)
     return f'<a href="tg://user?id={user_id}">{name}</a>{handle} [<code>{user_id}</code>]'
 
 
+def render_template(template: str, values: dict[str, str]) -> str:
+    """Safely replace known {key} placeholders without failing on arbitrary braces."""
+    escaped_template = html.escape(template, quote=False)
+
+    def _repl(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in values:
+            return values[key]
+        return match.group(0)
+
+    return re.sub(r"\{([a-zA-Z0-9_]+)\}", _repl, escaped_template)
+
+
 def parse_account_line(line: str) -> tuple[str, str, str | None] | None:
     """Parse a bulk-import account line.
 

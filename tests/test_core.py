@@ -266,6 +266,177 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
             await self.db.purchase_plan(401, plan_id)
         self.assertEqual(ctx.exception.code, "insufficient_balance")
 
+    async def test_categories_variants_and_order_name(self) -> None:
+        from keyboards.user_kb import (
+            BTN_HOME,
+            categories_list_kb,
+            category_plans_kb,
+            topup_confirm_amount_kb,
+        )
+
+        await self.db.upsert_user(501, "buyer", "Buyer")
+        await self.db.adjust_balance(501, 1_000_000, "topup", actor_id=1)
+        await self.db.add_account("ws_full", "pw123")
+
+        cat1 = await self.db.create_category("ویندسکرایب یکماهه قانونی", button_style="danger", sort_order=1)
+        cat2 = await self.db.create_category("ویندسکرایب یکساله قانونی", button_style="primary", sort_order=2)
+
+        p1 = await self.db.create_plan(
+            "تک کاربر", 190000, category_id=cat1, button_style="danger", sort_order=1
+        )
+        await self.db.create_plan(
+            "دو کاربر", 360000, category_id=cat1, button_style="danger", sort_order=2
+        )
+        await self.db.create_plan(
+            "15 کاربر روی ایمیل شخصی", 2150000, category_id=cat1, button_style="success", sort_order=3
+        )
+
+        # Cannot delete category that still has plans
+        ok, _ = await self.db.delete_category(cat1)
+        self.assertFalse(ok)
+        # Can delete empty category
+        ok_empty, _ = await self.db.delete_category(cat2)
+        self.assertTrue(ok_empty)
+
+        # Purchase includes category name in order display name
+        res = await self.db.purchase_plan(501, p1)
+        self.assertEqual(res.plan_name, "ویندسکرایب یکماهه قانونی — تک کاربر")
+
+        # Verify keyboard layouts & RTL order
+        cats_kb = categories_list_kb(await self.db.list_categories(active_only=True))
+        self.assertEqual(cats_kb.inline_keyboard[0][0].style, "danger")
+        self.assertEqual(cats_kb.inline_keyboard[-1][0].text, BTN_HOME)
+
+        plans_kb = category_plans_kb(await self.db.list_plans(active_only=True, category_id=cat1))
+        self.assertEqual(plans_kb.inline_keyboard[0][0].text, "💲 مبلغ")
+        self.assertEqual(plans_kb.inline_keyboard[0][1].text, "🛍 محصول")
+        self.assertEqual(plans_kb.inline_keyboard[1][0].text, "190,000 تومان")
+        self.assertEqual(plans_kb.inline_keyboard[1][1].text, "تک کاربر")
+        self.assertEqual(plans_kb.inline_keyboard[3][0].style, "success")
+
+        oos_plans_kb = category_plans_kb(
+            await self.db.list_plans(active_only=True, category_id=cat1), in_stock=False
+        )
+        self.assertEqual(oos_plans_kb.inline_keyboard[1][1].text, "تک کاربر (ناموجود)")
+        self.assertIsNone(oos_plans_kb.inline_keyboard[1][1].style)
+        self.assertEqual(oos_plans_kb.inline_keyboard[3][1].text, "15 کاربر روی ایمیل شخصی (ناموجود)")
+        self.assertIsNone(oos_plans_kb.inline_keyboard[3][0].style)
+
+        topup_kb = topup_confirm_amount_kb(back_cb="plan:view:1")
+        self.assertEqual(topup_kb.inline_keyboard[0][0].text, "1,000,000 تومان")
+        self.assertEqual(topup_kb.inline_keyboard[0][1].text, "750,000 تومان")
+        self.assertEqual(topup_kb.inline_keyboard[-2][0].callback_data, "topup:custom")
+        self.assertEqual(topup_kb.inline_keyboard[-2][0].text, "✍️ رقم دلخواه")
+        self.assertEqual(topup_kb.inline_keyboard[-1][0].callback_data, "plan:view:1")
+
+        # Verify single contextual back button on every purchase screen
+        from keyboards.user_kb import (
+            BTN_BACK_PREV,
+            BTN_CANCEL_RECEIPT,
+            back_prev_reply_kb,
+            cancel_receipt_reply_kb,
+            payment_info_kb,
+            plan_detail_kb,
+        )
+
+        # category_plans_kb: only 1 back button -> cat:list
+        plan_list_backs = [
+            b for row in plans_kb.inline_keyboard for b in row if "بازگشت" in b.text
+        ]
+        self.assertEqual(len(plan_list_backs), 1)
+        self.assertEqual(plan_list_backs[0].callback_data, "cat:list")
+
+        # plan_detail_kb: only 1 back button -> cat:view:{cat1}
+        detail_kb = plan_detail_kb(p1, category_id=cat1, in_stock=True, can_afford=False)
+        detail_backs = [
+            b for row in detail_kb.inline_keyboard for b in row if "بازگشت" in b.text
+        ]
+        self.assertEqual(len(detail_backs), 1)
+        self.assertEqual(detail_backs[0].callback_data, f"cat:view:{cat1}")
+        self.assertEqual(detail_kb.inline_keyboard[0][0].callback_data, f"wallet:topup:{p1}")
+
+        # payment_info_kb: copy buttons + send receipt + single blue back button
+        pay_kb = payment_info_kb("6219-8614-6630-0661", 50700)
+        self.assertEqual(pay_kb.inline_keyboard[0][0].text, "کپی مبلغ")
+        self.assertEqual(pay_kb.inline_keyboard[0][0].copy_text.text, "507000")
+        self.assertEqual(pay_kb.inline_keyboard[0][1].text, "کپی شماره کارت")
+        self.assertEqual(pay_kb.inline_keyboard[0][1].copy_text.text, "6219861466300661")
+        self.assertEqual(pay_kb.inline_keyboard[1][0].callback_data, "topup:send_receipt")
+        self.assertEqual(pay_kb.inline_keyboard[2][0].callback_data, "topup:back_to_amounts")
+        self.assertEqual(pay_kb.inline_keyboard[2][0].style, "primary")
+
+        # Receipt & custom-amount reply keyboards have only 1 button
+        receipt_kb = cancel_receipt_reply_kb()
+        self.assertEqual(len(receipt_kb.keyboard), 1)
+        self.assertEqual(receipt_kb.keyboard[0][0].text, BTN_CANCEL_RECEIPT)
+        self.assertEqual(receipt_kb.keyboard[0][0].style, "primary")
+
+        prev_kb = back_prev_reply_kb()
+        self.assertEqual(len(prev_kb.keyboard), 1)
+        self.assertEqual(prev_kb.keyboard[0][0].text, BTN_BACK_PREV)
+
+        # Payment viewing reply keyboard and cancel confirmation inline keyboard
+        from keyboards.user_kb import (
+            BTN_CANCEL_PAYMENT,
+            cancel_payment_reply_kb,
+            confirm_cancel_payment_kb,
+        )
+        from utils import render_template
+
+        pay_reply_kb = cancel_payment_reply_kb()
+        self.assertEqual(len(pay_reply_kb.keyboard), 1)
+        self.assertEqual(pay_reply_kb.keyboard[0][0].text, BTN_CANCEL_PAYMENT)
+        self.assertEqual(pay_reply_kb.keyboard[0][0].style, "primary")
+
+        confirm_kb = confirm_cancel_payment_kb()
+        self.assertEqual(confirm_kb.inline_keyboard[0][0].text, "❌ خیر")
+        self.assertEqual(confirm_kb.inline_keyboard[0][0].callback_data, "topup:cancel_no")
+        self.assertEqual(confirm_kb.inline_keyboard[0][0].style, "success")
+        self.assertEqual(confirm_kb.inline_keyboard[0][1].text, "✅ بله")
+        self.assertEqual(confirm_kb.inline_keyboard[0][1].callback_data, "topup:cancel_yes")
+        self.assertEqual(confirm_kb.inline_keyboard[0][1].style, "danger")
+
+        # Safe template rendering escapes HTML and tolerates unknown placeholders
+        rendered = render_template(
+            "مبلغ {amount_toman} <test> {unknown_var}",
+            {"amount_toman": "<b>50,000</b>"},
+        )
+        self.assertEqual(rendered, "مبلغ <b>50,000</b> &lt;test&gt; {unknown_var}")
+
+        # Both editable templates are seeded in DB settings
+        pay_tpl = await self.db.get_setting("payment_info_template")
+        plan_tpl = await self.db.get_setting("plan_detail_template")
+        self.assertIn("{card_number}", pay_tpl)
+        self.assertIn("{amount_rial}", pay_tpl)
+        self.assertIn("{afford_note}", plan_tpl)
+        self.assertIn("{twofa_limit}", plan_tpl)
+
+        # Deactivating all active accounts blocks cb_plan_view with an alert and no navigation
+        from unittest.mock import AsyncMock, MagicMock
+        from handlers.user import cb_plan_view
+
+        await self.db.toggle_account(
+            (await self.db.list_accounts(limit=1))[0]["id"]
+        )
+        cb = MagicMock()
+        cb.data = f"plan:view:{p1}"
+        cb.from_user.id = 501
+        cb.from_user.username = "buyer"
+        cb.from_user.full_name = "Buyer"
+        cb.answer = AsyncMock()
+        cb.message.edit_text = AsyncMock()
+        await cb_plan_view(cb, self.db)
+        cb.answer.assert_awaited_once()
+        self.assertTrue(cb.answer.call_args.kwargs.get("show_alert"))
+        self.assertIn("ناموجود", cb.answer.call_args.args[0])
+        cb.message.edit_text.assert_not_awaited()
+
+        # Deactivating parent category blocks purchase of its variants
+        await self.db.update_category_field(cat1, "is_active", 0)
+        with self.assertRaises(PurchaseError) as ctx:
+            await self.db.purchase_plan(501, p1)
+        self.assertEqual(ctx.exception.code, "plan_unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()

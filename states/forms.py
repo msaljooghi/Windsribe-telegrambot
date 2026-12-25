@@ -2,15 +2,28 @@ from aiogram.fsm.state import State, StatesGroup
 
 
 class TopUpStates(StatesGroup):
+    choosing_amount = State()
     waiting_amount = State()
+    viewing_payment = State()
+    confirming_cancel_payment = State()
     waiting_receipt = State()
+
+
+class AdminAddCategoryStates(StatesGroup):
+    waiting_name = State()
+    waiting_style = State()
+    waiting_description = State()
+
+
+class AdminEditCategoryStates(StatesGroup):
+    waiting_value = State()
 
 
 class AdminAddPlanStates(StatesGroup):
     waiting_name = State()
     waiting_price = State()
-    waiting_duration = State()
     waiting_2fa_limit = State()
+    waiting_duration = State()
     waiting_description = State()
 
 

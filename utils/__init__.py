@@ -5,6 +5,7 @@ from .formatting import (
     parse_account_line,
     parse_positive_int,
     parse_signed_int,
+    render_template,
     user_display_html,
 )
 from .totp import generate_totp_code, normalize_totp_secret
@@ -18,5 +19,6 @@ __all__ = [
     "parse_account_line",
     "parse_positive_int",
     "parse_signed_int",
+    "render_template",
     "user_display_html",
 ]

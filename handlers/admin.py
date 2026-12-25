@@ -10,28 +10,36 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from config import Settings
-from db import Database
+from db import DEFAULT_SETTINGS_MAP, Database
 from keyboards.admin_kb import (
     admin_2fa_action_kb,
     admin_account_detail_kb,
     admin_accounts_list_kb,
     admin_accounts_menu_kb,
     admin_back_kb,
+    admin_categories_kb,
+    admin_category_detail_kb,
+    admin_category_plans_kb,
     admin_menu_kb,
+    admin_move_plan_category_kb,
     admin_plan_detail_kb,
-    admin_plans_kb,
+    admin_setting_edit_kb,
     admin_settings_kb,
+    admin_style_picker_kb,
     admin_topup_action_kb,
     admin_user_detail_kb,
     skip_or_cancel_kb,
+    style_badge,
 )
 from keyboards.user_kb import BTN_ADMIN, cancel_inline_kb, totp_refresh_kb
 from states.forms import (
     AdminAddAccountStates,
+    AdminAddCategoryStates,
     AdminAddPlanStates,
     AdminBroadcastStates,
     AdminBulkImportStates,
     AdminEditAccountTotpStates,
+    AdminEditCategoryStates,
     AdminEditPlanStates,
     AdminRejectTopUpStates,
     AdminSettingStates,
@@ -69,19 +77,56 @@ def _setting_label(key: str) -> str:
         "card_holder": "نام صاحب کارت",
         "min_topup": "حداقل مبلغ شارژ (تومان)",
         "support_username": "آیدی پشتیبانی",
+        "payment_info_template": "متن مشخصات واریز",
+        "plan_detail_template": "متن جزئیات محصول",
         "welcome_message": "پیام خوش‌آمدگویی",
         "rules_message": "متن قوانین و راهنما",
     }
     return labels.get(key, key)
 
 
+_TEMPLATE_HELP: dict[str, str] = {
+    "payment_info_template": (
+        "متغیرهای قابل استفاده:\n"
+        "• <code>{amount_toman}</code> — مبلغ به تومان\n"
+        "• <code>{amount_rial}</code> — مبلغ به ریال\n"
+        "• <code>{card_number}</code> — شماره کارت\n"
+        "• <code>{card_holder}</code> — نام صاحب کارت"
+    ),
+    "plan_detail_template": (
+        "متغیرهای قابل استفاده:\n"
+        "• <code>{title}</code> — نام کامل (دسته — پلن)\n"
+        "• <code>{category_name}</code> — نام دسته‌بندی\n"
+        "• <code>{plan_name}</code> — نام پلن\n"
+        "• <code>{description}</code> — توضیحات\n"
+        "• <code>{description_block}</code> — توضیحات (در صورت وجود)\n"
+        "• <code>{price}</code> — قیمت\n"
+        "• <code>{duration_days}</code> — مدت اعتبار (روز)\n"
+        "• <code>{twofa_limit}</code> — سقف کد 2FA\n"
+        "• <code>{stock_status}</code> — وضعیت موجودی\n"
+        "• <code>{balance}</code> — موجودی کیف پول کاربر\n"
+        "• <code>{afford_note}</code> — پیام کافی بودن یا کسری موجودی"
+    ),
+}
+
+
 def _plan_field_label(field: str) -> str:
     labels = {
-        "name": "نام پلن",
+        "name": "نام محصول (مثلاً تک کاربر)",
         "price": "قیمت (تومان)",
         "duration_days": "مدت اعتبار (روز)",
         "max_2fa_requests": "سقف درخواست 2FA (۰ = نامحدود)",
-        "description": "توضیحات پلن",
+        "description": "توضیحات",
+        "sort_order": "ترتیب نمایش (عدد کوچکتر بالاتر)",
+    }
+    return labels.get(field, field)
+
+
+def _cat_field_label(field: str) -> str:
+    labels = {
+        "name": "نام نوع محصول",
+        "description": "توضیحات نوع محصول",
+        "sort_order": "ترتیب نمایش (عدد کوچکتر بالاتر)",
     }
     return labels.get(field, field)
 
@@ -142,40 +187,279 @@ async def cb_admin_stats(callback: CallbackQuery, db: Database) -> None:
         f"🔐 درخواست‌های 2FA در انتظار: <b>{stats['pending_2fa']}</b>",
     ]
     if plans:
-        lines.append("\n📋 <b>آمار فروش به تفکیک پلن:</b>")
+        lines.append("\n📋 <b>آمار فروش به تفکیک محصول:</b>")
         for p in plans:
             state = "🟢" if p["is_active"] else "🔴"
+            cat_prefix = f"{escape(p['category_name'])} — " if p.get("category_name") else ""
             lines.append(
-                f"{state} {escape(p['name'])}: <b>{p['sold_count']}</b> سفارش ثبت‌شده"
+                f"{state} {cat_prefix}{escape(p['name'])}: <b>{p['sold_count']}</b> سفارش ثبت‌شده"
             )
     if callback.message:
         await callback.message.edit_text("\n".join(lines), reply_markup=admin_back_kb())
     await callback.answer()
 
 
-# ---------- Plans Management ----------
+# ---------- Categories (Product Types) Management ----------
 
 
-@router.callback_query(F.data == "adm:plans")
-async def cb_admin_plans(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+@router.callback_query(F.data.in_({"adm:cats", "adm:plans"}))
+async def cb_admin_categories(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
     await state.clear()
-    plans = await db.list_plans(active_only=False)
+    categories = await db.list_categories(active_only=False)
     text = (
-        "📋 <b>مدیریت پلن‌ها</b>\n\n"
-        "برای ویرایش یا حذف هر پلن روی آن بزنید یا پلن جدید بسازید:"
+        "📋 <b>مدیریت محصولات (نوع محصول ← قیمت و تعداد کاربر)</b>\n\n"
+        "ابتدا نوع محصول (مثلاً یکماهه، سه‌ماهه، یکساله) را بسازید یا انتخاب کنید "
+        "تا قیمت‌ها و تعداد کاربرهای آن را مدیریت نمایید:"
     )
     if callback.message:
-        await callback.message.edit_text(text, reply_markup=admin_plans_kb(plans))
+        await callback.message.edit_text(text, reply_markup=admin_categories_kb(categories))
     await callback.answer()
 
 
-@router.callback_query(F.data == "adm:plan:add")
-async def cb_admin_plan_add(callback: CallbackQuery, state: FSMContext) -> None:
+@router.callback_query(F.data == "adm:cat:add")
+async def cb_admin_cat_add(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminAddCategoryStates.waiting_name)
+    if callback.message:
+        await callback.message.edit_text(
+            "➕ <b>افزودن نوع محصول جدید</b>\n\n"
+            "نام نوع محصول را ارسال کنید (مثلاً: <code>ویندسکرایب یکماهه قانونی</code>):",
+            reply_markup=cancel_inline_kb("adm:cats"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminAddCategoryStates.waiting_name, F.text)
+async def msg_cat_name(message: Message, state: FSMContext) -> None:
+    name = (message.text or "").strip()
+    if not name:
+        await message.answer("⚠️ نام نوع محصول نمی‌تواند خالی باشد.")
+        return
+    await state.update_data(name=name)
+    await state.set_state(AdminAddCategoryStates.waiting_style)
+    await message.answer(
+        "🎨 رنگ دکمه این نوع محصول را انتخاب کنید:",
+        reply_markup=admin_style_picker_kb("adm:cat:newstyle", "adm:cats"),
+    )
+
+
+@router.callback_query(AdminAddCategoryStates.waiting_style, F.data.startswith("adm:cat:newstyle:"))
+async def cb_cat_new_style(callback: CallbackQuery, state: FSMContext) -> None:
+    raw = callback.data.split(":")[3]
+    style = "" if raw == "none" else raw
+    await state.update_data(button_style=style)
+    await state.set_state(AdminAddCategoryStates.waiting_description)
+    if callback.message:
+        await callback.message.edit_text(
+            "📝 توضیحات کوتاه نوع محصول را ارسال کنید (یا دکمه رد کردن را بزنید):",
+            reply_markup=skip_or_cancel_kb("adm:cat:skip_desc", "adm:cats"),
+        )
+    await callback.answer()
+
+
+async def _finalize_add_category(
+    target: Message | CallbackQuery, state: FSMContext, db: Database, description: str
+) -> None:
+    data = await state.get_data()
+    cat_id = await db.create_category(
+        name=data["name"],
+        description=description,
+        button_style=data.get("button_style", ""),
+    )
+    await state.clear()
+    await _render_category_detail(
+        target, cat_id, db, edit=isinstance(target, CallbackQuery), notice="✅ نوع محصول با موفقیت ایجاد شد!\n\n"
+    )
+
+
+@router.callback_query(AdminAddCategoryStates.waiting_description, F.data == "adm:cat:skip_desc")
+async def cb_cat_skip_desc(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    await _finalize_add_category(callback, state, db, "")
+
+
+@router.message(AdminAddCategoryStates.waiting_description, F.text)
+async def msg_cat_desc(message: Message, state: FSMContext, db: Database) -> None:
+    await _finalize_add_category(message, state, db, (message.text or "").strip())
+
+
+async def _render_category_detail(
+    target: Message | CallbackQuery,
+    category_id: int,
+    db: Database,
+    *,
+    edit: bool = True,
+    notice: str = "",
+) -> None:
+    cat = await db.get_category(category_id)
+    if not cat:
+        if isinstance(target, CallbackQuery):
+            await target.answer("نوع محصول یافت نشد.", show_alert=True)
+        return
+    status = "فعال 🟢" if cat["is_active"] else "غیرفعال 🔴"
+    text = (
+        f"{notice}"
+        f"📂 <b>نوع محصول #{cat['id']}</b>\n\n"
+        f"نام: <b>{escape(cat['name'])}</b>\n"
+        f"وضعیت: <b>{status}</b>\n"
+        f"رنگ دکمه: <b>{style_badge(cat.get('button_style'))}</b>\n"
+        f"ترتیب نمایش: <b>{cat['sort_order']}</b>\n"
+        f"تعداد قیمت‌ها/پلن‌ها: <b>{cat['plans_count']}</b> (فعال: {cat['active_plans_count']})\n"
+        f"توضیحات: {escape(cat['description'] or 'ندارد')}"
+    )
+    kb = admin_category_detail_kb(
+        category_id, bool(cat["is_active"]), int(cat["plans_count"])
+    )
+    if isinstance(target, CallbackQuery):
+        if edit and target.message:
+            await target.message.edit_text(text, reply_markup=kb)
+        elif target.message:
+            await target.message.answer(text, reply_markup=kb)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("adm:cat:view:"))
+async def cb_admin_cat_view(callback: CallbackQuery, db: Database) -> None:
+    cat_id = int(callback.data.split(":")[3])
+    await _render_category_detail(callback, cat_id, db, edit=True)
+
+
+@router.callback_query(F.data.startswith("adm:cat:toggle:"))
+async def cb_admin_cat_toggle(callback: CallbackQuery, db: Database) -> None:
+    cat_id = int(callback.data.split(":")[3])
+    cat = await db.get_category(cat_id)
+    if not cat:
+        await callback.answer("نوع محصول یافت نشد.", show_alert=True)
+        return
+    await db.update_category_field(cat_id, "is_active", 0 if cat["is_active"] else 1)
+    await _render_category_detail(callback, cat_id, db, edit=True)
+
+
+@router.callback_query(F.data.startswith("adm:cat:del:"))
+async def cb_admin_cat_del(callback: CallbackQuery, db: Database) -> None:
+    cat_id = int(callback.data.split(":")[3])
+    ok, msg = await db.delete_category(cat_id)
+    if not ok:
+        await callback.answer(msg, show_alert=True)
+        return
+    categories = await db.list_categories(active_only=False)
+    if callback.message:
+        await callback.message.edit_text(
+            f"✅ {msg}\n\n📋 <b>مدیریت محصولات:</b>",
+            reply_markup=admin_categories_kb(categories),
+        )
+    await callback.answer("حذف شد")
+
+
+@router.callback_query(F.data.startswith("adm:cat:style:"))
+async def cb_admin_cat_style(callback: CallbackQuery) -> None:
+    cat_id = int(callback.data.split(":")[3])
+    if callback.message:
+        await callback.message.edit_text(
+            "🎨 رنگ جدید دکمه این نوع محصول را انتخاب کنید:",
+            reply_markup=admin_style_picker_kb(
+                f"adm:cat:setstyle:{cat_id}", f"adm:cat:view:{cat_id}"
+            ),
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:cat:setstyle:"))
+async def cb_admin_cat_setstyle(callback: CallbackQuery, db: Database) -> None:
+    _, _, _, cat_id_str, raw_style = callback.data.split(":")
+    cat_id = int(cat_id_str)
+    style = "" if raw_style == "none" else raw_style
+    await db.update_category_field(cat_id, "button_style", style)
+    await _render_category_detail(callback, cat_id, db, edit=True)
+
+
+@router.callback_query(F.data.startswith("adm:cat:edit:"))
+async def cb_admin_cat_edit(callback: CallbackQuery, state: FSMContext) -> None:
+    _, _, _, cat_id_str, field = callback.data.split(":")
+    cat_id = int(cat_id_str)
+    await state.update_data(category_id=cat_id, field=field)
+    await state.set_state(AdminEditCategoryStates.waiting_value)
+    if callback.message:
+        await callback.message.edit_text(
+            f"✏️ مقدار جدید برای <b>{_cat_field_label(field)}</b> را ارسال کنید:",
+            reply_markup=cancel_inline_kb(f"adm:cat:view:{cat_id}"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminEditCategoryStates.waiting_value, F.text)
+async def msg_admin_cat_edit_value(
+    message: Message, state: FSMContext, db: Database
+) -> None:
+    data = await state.get_data()
+    cat_id = int(data["category_id"])
+    field = str(data["field"])
+    raw = (message.text or "").strip()
+
+    value: Any
+    if field == "sort_order":
+        parsed = parse_signed_int(raw)
+        if parsed is None:
+            await message.answer("⚠️ لطفاً یک عدد صحیح وارد کنید (مثلاً <code>1</code>).")
+            return
+        value = parsed
+    else:
+        if field == "name" and not raw:
+            await message.answer("⚠️ نام نوع محصول نمی‌تواند خالی باشد.")
+            return
+        value = raw
+
+    await db.update_category_field(cat_id, field, value)
+    await state.clear()
+    await message.answer("✅ تغییر با موفقیت ذخیره شد.")
+    await _render_category_detail(message, cat_id, db, edit=False)
+
+
+@router.callback_query(F.data.startswith("adm:cat:plans:"))
+async def cb_admin_cat_plans(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    await state.clear()
+    cat_id = int(callback.data.split(":")[3])
+    cat = await db.get_category(cat_id)
+    if not cat:
+        await callback.answer("نوع محصول یافت نشد.", show_alert=True)
+        return
+    plans = await db.list_plans(active_only=False, category_id=cat_id)
+    text = (
+        f"📦 <b>قیمت‌ها و تعداد کاربر — {escape(cat['name'])}</b>\n\n"
+        "برای ویرایش یا حذف هر مورد روی آن بزنید یا گزینه جدید اضافه کنید:"
+    )
+    if callback.message:
+        await callback.message.edit_text(
+            text, reply_markup=admin_category_plans_kb(cat_id, plans)
+        )
+    await callback.answer()
+
+
+# ---------- Plans (User-count / Price Variants) Management ----------
+
+
+@router.callback_query(F.data.startswith("adm:plan:add:"))
+async def cb_admin_plan_add(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    cat_id = int(callback.data.split(":")[3])
+    cat = await db.get_category(cat_id)
+    if not cat:
+        await callback.answer("نوع محصول یافت نشد.", show_alert=True)
+        return
+    await state.update_data(category_id=cat_id, button_style=cat.get("button_style", ""))
     await state.set_state(AdminAddPlanStates.waiting_name)
     if callback.message:
         await callback.message.edit_text(
-            "➕ <b>افزودن پلن جدید</b>\n\nنام پلن را ارسال کنید (مثلاً: <code>ویندسکرایب پرو ۱ ماهه</code>):",
-            reply_markup=cancel_inline_kb("adm:plans"),
+            f"➕ <b>افزودن قیمت/تعداد کاربر جدید به «{escape(cat['name'])}»</b>\n\n"
+            "نام محصول را ارسال کنید (مثلاً: <code>تک کاربر</code> یا <code>دو کاربر</code> یا <code>15 کاربر روی ایمیل شخصی</code>):",
+            reply_markup=cancel_inline_kb(f"adm:cat:plans:{cat_id}"),
         )
     await callback.answer()
 
@@ -184,13 +468,14 @@ async def cb_admin_plan_add(callback: CallbackQuery, state: FSMContext) -> None:
 async def msg_plan_name(message: Message, state: FSMContext) -> None:
     name = (message.text or "").strip()
     if not name:
-        await message.answer("⚠️ نام پلن نمی‌تواند خالی باشد.")
+        await message.answer("⚠️ نام محصول نمی‌تواند خالی باشد.")
         return
+    data = await state.get_data()
     await state.update_data(name=name)
     await state.set_state(AdminAddPlanStates.waiting_price)
     await message.answer(
-        "💵 قیمت پلن را به <b>تومان</b> وارد کنید (مثلاً: <code>150000</code>):",
-        reply_markup=cancel_inline_kb("adm:plans"),
+        "💵 قیمت را به <b>تومان</b> وارد کنید (مثلاً: <code>190000</code>):",
+        reply_markup=cancel_inline_kb(f"adm:cat:plans:{data['category_id']}"),
     )
 
 
@@ -200,26 +485,13 @@ async def msg_plan_price(message: Message, state: FSMContext) -> None:
     if price is None:
         await message.answer("⚠️ لطفاً یک عدد معتبر برای قیمت وارد کنید.")
         return
+    data = await state.get_data()
     await state.update_data(price=price)
-    await state.set_state(AdminAddPlanStates.waiting_duration)
-    await message.answer(
-        "📅 مدت اعتبار پلن را به <b>روز</b> وارد کنید (مثلاً: <code>30</code>):",
-        reply_markup=cancel_inline_kb("adm:plans"),
-    )
-
-
-@router.message(AdminAddPlanStates.waiting_duration, F.text)
-async def msg_plan_duration(message: Message, state: FSMContext) -> None:
-    days = parse_positive_int(message.text or "", allow_zero=False)
-    if days is None:
-        await message.answer("⚠️ لطفاً یک عدد مثبت برای مدت اعتبار (روز) وارد کنید.")
-        return
-    await state.update_data(duration_days=days)
     await state.set_state(AdminAddPlanStates.waiting_2fa_limit)
     await message.answer(
         "🔐 سقف مجاز دریافت کد 2FA برای هر سفارش را وارد کنید:\n"
-        "(عدد <code>0</code> یعنی نامحدود، مثلاً: <code>3</code>)",
-        reply_markup=cancel_inline_kb("adm:plans"),
+        "(عدد <code>0</code> یعنی نامحدود، مثلاً: <code>1</code> یا <code>3</code>)",
+        reply_markup=cancel_inline_kb(f"adm:cat:plans:{data['category_id']}"),
     )
 
 
@@ -229,11 +501,40 @@ async def msg_plan_2fa_limit(message: Message, state: FSMContext) -> None:
     if limit is None:
         await message.answer("⚠️ لطفاً عدد ۰ یا بیشتر وارد کنید.")
         return
+    data = await state.get_data()
     await state.update_data(max_2fa_requests=limit)
+    await state.set_state(AdminAddPlanStates.waiting_duration)
+    await message.answer(
+        "📅 مدت اعتبار را به <b>روز</b> وارد کنید (یا دکمه رد کردن برای پیش‌فرض <code>30</code> روز):",
+        reply_markup=skip_or_cancel_kb("adm:plan:skip_dur", f"adm:cat:plans:{data['category_id']}"),
+    )
+
+
+@router.callback_query(AdminAddPlanStates.waiting_duration, F.data == "adm:plan:skip_dur")
+async def cb_plan_skip_dur(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    await state.update_data(duration_days=30)
+    await state.set_state(AdminAddPlanStates.waiting_description)
+    if callback.message:
+        await callback.message.edit_text(
+            "📝 توضیحات کوتاه را ارسال کنید (یا دکمه رد کردن را بزنید):",
+            reply_markup=skip_or_cancel_kb("adm:plan:skip_desc", f"adm:cat:plans:{data['category_id']}"),
+        )
+    await callback.answer()
+
+
+@router.message(AdminAddPlanStates.waiting_duration, F.text)
+async def msg_plan_duration(message: Message, state: FSMContext) -> None:
+    days = parse_positive_int(message.text or "", allow_zero=False)
+    if days is None:
+        await message.answer("⚠️ لطفاً یک عدد مثبت برای مدت اعتبار (روز) وارد کنید.")
+        return
+    data = await state.get_data()
+    await state.update_data(duration_days=days)
     await state.set_state(AdminAddPlanStates.waiting_description)
     await message.answer(
-        "📝 توضیحات کوتاه پلن را ارسال کنید (یا دکمه رد کردن را بزنید):",
-        reply_markup=skip_or_cancel_kb("adm:plan:skip_desc", "adm:plans"),
+        "📝 توضیحات کوتاه را ارسال کنید (یا دکمه رد کردن را بزنید):",
+        reply_markup=skip_or_cancel_kb("adm:plan:skip_desc", f"adm:cat:plans:{data['category_id']}"),
     )
 
 
@@ -241,26 +542,24 @@ async def _finalize_add_plan(
     target: Message | CallbackQuery, state: FSMContext, db: Database, description: str
 ) -> None:
     data = await state.get_data()
+    cat_id = int(data["category_id"])
     plan_id = await db.create_plan(
         name=data["name"],
         price=int(data["price"]),
-        duration_days=int(data["duration_days"]),
+        duration_days=int(data.get("duration_days", 30)),
         max_2fa_requests=int(data["max_2fa_requests"]),
         description=description,
+        category_id=cat_id,
+        button_style=data.get("button_style", ""),
     )
     await state.clear()
-    text = (
-        f"✅ پلن <b>{escape(data['name'])}</b> (#{plan_id}) با موفقیت ایجاد شد!\n"
-        f"💵 قیمت: <b>{format_toman(int(data['price']))}</b>\n"
-        f"📅 مدت: <b>{data['duration_days']} روز</b>\n"
-        f"🔐 سقف 2FA: <b>{'نامحدود' if int(data['max_2fa_requests']) == 0 else data['max_2fa_requests']}</b>"
+    await _render_plan_detail(
+        target,
+        plan_id,
+        db,
+        edit=isinstance(target, CallbackQuery),
+        notice="✅ پلن/قیمت جدید با موفقیت ایجاد شد!\n\n",
     )
-    kb = admin_back_kb("adm:plans", "📋 بازگشت به پلن‌ها")
-    if isinstance(target, CallbackQuery) and target.message:
-        await target.message.edit_text(text, reply_markup=kb)
-        await target.answer("پلن ایجاد شد ✅")
-    elif isinstance(target, Message):
-        await target.answer(text, reply_markup=kb)
 
 
 @router.callback_query(AdminAddPlanStates.waiting_description, F.data == "adm:plan:skip_desc")
@@ -274,7 +573,12 @@ async def msg_plan_desc(message: Message, state: FSMContext, db: Database) -> No
 
 
 async def _render_plan_detail(
-    target: Message | CallbackQuery, plan_id: int, db: Database, *, edit: bool = True
+    target: Message | CallbackQuery,
+    plan_id: int,
+    db: Database,
+    *,
+    edit: bool = True,
+    notice: str = "",
 ) -> None:
     plan = await db.get_plan(plan_id)
     if not plan:
@@ -285,18 +589,23 @@ async def _render_plan_detail(
     limit_text = (
         "نامحدود" if int(plan["max_2fa_requests"]) == 0 else f"{plan['max_2fa_requests']} بار"
     )
+    cat_id = int(plan["category_id"]) if plan.get("category_id") is not None else None
     text = (
-        f"📋 <b>جزئیات پلن #{plan['id']}</b>\n\n"
+        f"{notice}"
+        f"📋 <b>جزئیات قیمت/پلن #{plan['id']}</b>\n\n"
+        f"نوع محصول: <b>{escape(plan.get('category_name') or 'بدون دسته')}</b>\n"
         f"نام: <b>{escape(plan['name'])}</b>\n"
         f"وضعیت: <b>{status}</b>\n"
         f"قیمت: <b>{format_toman(int(plan['price']))}</b>\n"
+        f"رنگ دکمه: <b>{style_badge(plan.get('button_style'))}</b>\n"
+        f"ترتیب نمایش: <b>{plan['sort_order']}</b>\n"
         f"مدت اعتبار: <b>{plan['duration_days']} روز</b>\n"
         f"سقف 2FA: <b>{limit_text}</b>\n"
         f"تعداد فروش: <b>{plan['sold_count']} سفارش</b>\n"
         f"توضیحات: {escape(plan['description'] or 'ندارد')}\n\n"
         f"ℹ️ همه پلن‌ها به صورت مشترک از اکانت‌های فعال انبار (بدون محدودیت ظرفیت) تحویل داده می‌شوند."
     )
-    kb = admin_plan_detail_kb(plan_id, bool(plan["is_active"]))
+    kb = admin_plan_detail_kb(plan_id, cat_id, bool(plan["is_active"]))
     if isinstance(target, CallbackQuery):
         if edit and target.message:
             await target.message.edit_text(text, reply_markup=kb)
@@ -325,18 +634,71 @@ async def cb_admin_plan_toggle(callback: CallbackQuery, db: Database) -> None:
     await _render_plan_detail(callback, plan_id, db, edit=True)
 
 
+@router.callback_query(F.data.startswith("adm:plan:style:"))
+async def cb_admin_plan_style(callback: CallbackQuery) -> None:
+    plan_id = int(callback.data.split(":")[3])
+    if callback.message:
+        await callback.message.edit_text(
+            "🎨 رنگ جدید دکمه این ردیف را انتخاب کنید:",
+            reply_markup=admin_style_picker_kb(
+                f"adm:plan:setstyle:{plan_id}", f"adm:plan:view:{plan_id}"
+            ),
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:plan:setstyle:"))
+async def cb_admin_plan_setstyle(callback: CallbackQuery, db: Database) -> None:
+    _, _, _, plan_id_str, raw_style = callback.data.split(":")
+    plan_id = int(plan_id_str)
+    style = "" if raw_style == "none" else raw_style
+    await db.update_plan_field(plan_id, "button_style", style)
+    await _render_plan_detail(callback, plan_id, db, edit=True)
+
+
+@router.callback_query(F.data.startswith("adm:plan:movecat:"))
+async def cb_admin_plan_movecat(callback: CallbackQuery, db: Database) -> None:
+    plan_id = int(callback.data.split(":")[3])
+    categories = await db.list_categories(active_only=False)
+    if callback.message:
+        await callback.message.edit_text(
+            "📂 نوع محصول مقصد را انتخاب کنید:",
+            reply_markup=admin_move_plan_category_kb(plan_id, categories),
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:plan:setcat:"))
+async def cb_admin_plan_setcat(callback: CallbackQuery, db: Database) -> None:
+    _, _, _, plan_id_str, cat_id_str = callback.data.split(":")
+    plan_id = int(plan_id_str)
+    cat_id = int(cat_id_str)
+    await db.update_plan_field(plan_id, "category_id", cat_id)
+    await _render_plan_detail(callback, plan_id, db, edit=True)
+
+
 @router.callback_query(F.data.startswith("adm:plan:del:"))
 async def cb_admin_plan_del(callback: CallbackQuery, db: Database) -> None:
     plan_id = int(callback.data.split(":")[3])
+    plan = await db.get_plan(plan_id)
+    cat_id = int(plan["category_id"]) if plan and plan.get("category_id") is not None else None
     ok, msg = await db.delete_plan(plan_id)
     if not ok:
         await callback.answer(msg, show_alert=True)
         return
-    plans = await db.list_plans(active_only=False)
     if callback.message:
-        await callback.message.edit_text(
-            f"✅ {msg}\n\n📋 <b>مدیریت پلن‌ها:</b>", reply_markup=admin_plans_kb(plans)
-        )
+        if cat_id is not None:
+            plans = await db.list_plans(active_only=False, category_id=cat_id)
+            await callback.message.edit_text(
+                f"✅ {msg}\n\n📦 <b>لیست قیمت‌ها:</b>",
+                reply_markup=admin_category_plans_kb(cat_id, plans),
+            )
+        else:
+            categories = await db.list_categories(active_only=False)
+            await callback.message.edit_text(
+                f"✅ {msg}\n\n📋 <b>مدیریت محصولات:</b>",
+                reply_markup=admin_categories_kb(categories),
+            )
     await callback.answer("حذف شد")
 
 
@@ -376,9 +738,15 @@ async def msg_admin_plan_edit_value(
             await message.answer("⚠️ لطفاً یک عدد مثبت وارد کنید.")
             return
         value = parsed
+    elif field == "sort_order":
+        parsed = parse_signed_int(raw)
+        if parsed is None:
+            await message.answer("⚠️ لطفاً یک عدد صحیح وارد کنید.")
+            return
+        value = parsed
     else:
         if field == "name" and not raw:
-            await message.answer("⚠️ نام پلن نمی‌تواند خالی باشد.")
+            await message.answer("⚠️ نام محصول نمی‌تواند خالی باشد.")
             return
         value = raw
 
@@ -1087,16 +1455,43 @@ async def cb_admin_settings(callback: CallbackQuery, db: Database) -> None:
 
 
 @router.callback_query(F.data.startswith("adm:set:"))
-async def cb_admin_set_start(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_admin_set_start(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
     key = callback.data.split(":")[2]
     await state.update_data(setting_key=key)
     await state.set_state(AdminSettingStates.waiting_value)
+    current = await db.get_setting(key, DEFAULT_SETTINGS_MAP.get(key, ""))
+    help_text = _TEMPLATE_HELP.get(key, "")
+    parts = [f"⚙️ مقدار جدید برای <b>{_setting_label(key)}</b> را ارسال کنید:"]
+    if help_text:
+        parts.append(f"\n{help_text}")
+    if current:
+        parts.append(f"\n📄 <b>مقدار فعلی:</b>\n<code>{escape(current)}</code>")
     if callback.message:
         await callback.message.edit_text(
-            f"⚙️ مقدار جدید برای <b>{_setting_label(key)}</b> را ارسال کنید:",
-            reply_markup=cancel_inline_kb("adm:settings"),
+            "\n".join(parts),
+            reply_markup=admin_setting_edit_kb(key, can_reset=key in _TEMPLATE_HELP),
         )
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:setreset:"))
+async def cb_admin_set_reset(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    key = callback.data.split(":")[2]
+    if key not in DEFAULT_SETTINGS_MAP:
+        await callback.answer("کلید نامعتبر است.", show_alert=True)
+        return
+    await db.set_setting(key, DEFAULT_SETTINGS_MAP[key])
+    await state.clear()
+    if callback.message:
+        await callback.message.edit_text(
+            f"✅ <b>{_setting_label(key)}</b> به متن پیش‌فرض بازگردانده شد.",
+            reply_markup=admin_back_kb("adm:settings", "⚙️ بازگشت به تنظیمات"),
+        )
+    await callback.answer("بازگردانی شد ✅")
 
 
 @router.message(AdminSettingStates.waiting_value, F.text)

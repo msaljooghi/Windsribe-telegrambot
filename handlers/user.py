@@ -10,21 +10,36 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from config import Settings
-from db import Database, PurchaseError, TwoFARequestError
+from db import (
+    DEFAULT_PAYMENT_INFO_TEMPLATE,
+    DEFAULT_PLAN_DETAIL_TEMPLATE,
+    Database,
+    PurchaseError,
+    TwoFARequestError,
+)
 from keyboards.admin_kb import admin_2fa_action_kb, admin_topup_action_kb
 from keyboards.user_kb import (
+    BTN_BACK_PREV,
     BTN_BUY,
+    BTN_CANCEL_PAYMENT,
+    BTN_CANCEL_RECEIPT,
+    BTN_HOME,
     BTN_ORDERS,
     BTN_RULES,
     BTN_SUPPORT,
     BTN_WALLET,
-    cancel_inline_kb,
+    back_prev_reply_kb,
+    cancel_payment_reply_kb,
+    cancel_receipt_reply_kb,
+    categories_list_kb,
+    category_plans_kb,
+    confirm_cancel_payment_kb,
     delivery_2fa_kb,
     main_menu_kb,
     order_detail_kb,
     orders_list_kb,
+    payment_info_kb,
     plan_detail_kb,
-    plans_list_kb,
     topup_confirm_amount_kb,
     totp_refresh_kb,
     wallet_menu_kb,
@@ -35,6 +50,7 @@ from utils import (
     format_toman,
     generate_totp_code,
     parse_positive_int,
+    render_template,
     user_display_html,
 )
 
@@ -75,65 +91,121 @@ async def _ensure_user(message_or_cb: Message | CallbackQuery, db: Database) -> 
     return user
 
 
-async def _send_plans_view(
-    target: Message | CallbackQuery, db: Database, *, edit: bool = False
-) -> None:
-    plans = await db.list_plans(active_only=True)
-    if not plans:
-        text = "😔 در حال حاضر هیچ پلن فعالی برای فروش وجود ندارد. لطفاً بعداً سر بزنید."
-        if isinstance(target, CallbackQuery):
-            if edit and target.message:
-                await target.message.edit_text(text)
-            else:
-                await target.message.answer(text)
-            await target.answer()
-        else:
-            await target.answer(text)
-        return
-
-    text = "🛒 <b>پلن‌های موجود اکانت ویندسکرایب:</b>\n\nلطفاً پلن مورد نظر خود را انتخاب کنید:"
-    in_stock = (await db.count_active_accounts()) > 0
-    kb = plans_list_kb(plans, in_stock=in_stock)
-    if isinstance(target, CallbackQuery):
-        if edit and target.message:
-            await target.message.edit_text(text, reply_markup=kb)
-        else:
-            await target.message.answer(text, reply_markup=kb)
-        await target.answer()
-    else:
-        await target.answer(text, reply_markup=kb)
-
-
-@router.message(CommandStart())
-async def cmd_start(
-    message: Message, state: FSMContext, db: Database, settings: Settings
+async def _send_home_menu(
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    db: Database,
+    settings: Settings,
 ) -> None:
     await state.clear()
-    user = await _ensure_user(message, db)
+    user = await _ensure_user(target, db)
     if not user:
         return
 
     welcome = await db.get_setting("welcome_message")
     balance_text = format_toman(int(user["balance"]))
     text = f"{escape(welcome)}\n\n💰 موجودی فعلی کیف پول: <b>{balance_text}</b>"
-    await message.answer(
-        text,
-        reply_markup=main_menu_kb(is_admin=settings.is_admin(message.from_user.id)),
-    )
+    kb = main_menu_kb(is_admin=settings.is_admin(target.from_user.id))
+    if isinstance(target, CallbackQuery):
+        if target.message:
+            try:
+                await target.message.delete()
+            except Exception:
+                pass
+            await target.message.answer(text, reply_markup=kb)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+async def _send_categories_view(
+    target: Message | CallbackQuery, db: Database, *, edit: bool = False
+) -> None:
+    categories = await db.list_categories(active_only=True)
+    if not categories:
+        text = "😔 در حال حاضر هیچ محصول فعالی برای فروش وجود ندارد. لطفاً بعداً سر بزنید."
+        if isinstance(target, CallbackQuery):
+            if edit and target.message:
+                await target.message.edit_text(text)
+            elif target.message:
+                await target.message.answer(text)
+            await target.answer()
+        else:
+            await target.answer(text)
+        return
+
+    text = "انتخاب نوع محصول"
+    kb = categories_list_kb(categories)
+    if isinstance(target, CallbackQuery):
+        if edit and target.message:
+            await target.message.edit_text(text, reply_markup=kb)
+        elif target.message:
+            await target.message.answer(text, reply_markup=kb)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+async def _send_category_plans_view(
+    callback: CallbackQuery, category_id: int, db: Database
+) -> None:
+    category = await db.get_category(category_id)
+    if not category or not category["is_active"]:
+        await callback.answer("این دسته‌بندی در دسترس نیست.", show_alert=True)
+        return
+
+    plans = await db.list_plans(active_only=True, category_id=category_id)
+    if not plans:
+        await callback.answer("فعلاً هیچ پلن فعالی در این دسته‌بندی ثبت نشده است.", show_alert=True)
+        return
+
+    in_stock = (await db.count_active_accounts()) > 0
+    desc = f"\n{escape(category['description'])}" if category.get("description") else ""
+    text = f"<b>انتخاب نوع محصول</b>\n\n📦 {escape(category['name'])}{desc}"
+    if callback.message:
+        await callback.message.edit_text(
+            text, reply_markup=category_plans_kb(plans, in_stock=in_stock)
+        )
+    await callback.answer()
+
+
+@router.message(CommandStart())
+@router.message(F.text == BTN_HOME)
+async def cmd_start(
+    message: Message, state: FSMContext, db: Database, settings: Settings
+) -> None:
+    await _send_home_menu(message, state, db, settings)
+
+
+@router.callback_query(F.data == "home")
+async def cb_home(
+    callback: CallbackQuery, state: FSMContext, db: Database, settings: Settings
+) -> None:
+    await _send_home_menu(callback, state, db, settings)
+
+
+@router.callback_query(F.data == "noop")
+async def cb_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
 
 
 @router.callback_query(F.data == "cancel_flow")
-async def cb_cancel_flow(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_cancel_flow(
+    callback: CallbackQuery, state: FSMContext, settings: Settings
+) -> None:
     await state.clear()
     if callback.message:
         try:
             await callback.message.edit_text("❌ عملیات لغو شد.")
         except Exception:
-            await callback.message.answer("❌ عملیات لغو شد.")
+            await callback.message.answer(
+                "❌ عملیات لغو شد.",
+                reply_markup=main_menu_kb(is_admin=settings.is_admin(callback.from_user.id)),
+            )
     await callback.answer("لغو شد")
 
 
-# ---------- Buy Flow ----------
+# ---------- Buy Flow (Categories -> Variants/Prices -> Confirm) ----------
 
 
 @router.message(F.text == BTN_BUY)
@@ -141,14 +213,22 @@ async def msg_buy(message: Message, state: FSMContext, db: Database) -> None:
     await state.clear()
     if not await _ensure_user(message, db):
         return
-    await _send_plans_view(message, db, edit=False)
+    await _send_categories_view(message, db, edit=False)
 
 
-@router.callback_query(F.data == "plan:list")
-async def cb_plan_list(callback: CallbackQuery, db: Database) -> None:
+@router.callback_query(F.data.in_({"cat:list", "plan:list"}))
+async def cb_cat_list(callback: CallbackQuery, db: Database) -> None:
     if not await _ensure_user(callback, db):
         return
-    await _send_plans_view(callback, db, edit=True)
+    await _send_categories_view(callback, db, edit=True)
+
+
+@router.callback_query(F.data.startswith("cat:view:"))
+async def cb_cat_view(callback: CallbackQuery, db: Database) -> None:
+    if not await _ensure_user(callback, db):
+        return
+    category_id = int(callback.data.split(":")[2])
+    await _send_category_plans_view(callback, category_id, db)
 
 
 @router.callback_query(F.data.startswith("plan:view:"))
@@ -159,37 +239,69 @@ async def cb_plan_view(callback: CallbackQuery, db: Database) -> None:
 
     plan_id = int(callback.data.split(":")[2])
     plan = await db.get_plan(plan_id)
-    if not plan or not plan["is_active"]:
+    if (
+        not plan
+        or not plan["is_active"]
+        or (plan.get("category_is_active") is not None and not plan["category_is_active"])
+    ):
         await callback.answer("این پلن در دسترس نیست.", show_alert=True)
         return
 
     price = int(plan["price"])
     balance = int(user["balance"])
     in_stock = (await db.count_active_accounts()) > 0
+    if not in_stock:
+        await callback.answer(
+            "😔 این محصول در حال حاضر ناموجود است. لطفاً بعداً دوباره بررسی کنید.",
+            show_alert=True,
+        )
+        return
     can_afford = balance >= price
 
-    desc = f"\n📝 توضیحات: {escape(plan['description'])}" if plan["description"] else ""
-    stock_text = "موجود (تحویل آنی) ✅" if in_stock else "ناموجود ❌"
+    title_plain = (
+        f"{plan['category_name']} — {plan['name']}"
+        if plan.get("category_name")
+        else str(plan["name"])
+    )
+    description_raw = str(plan.get("description") or "").strip()
+    description_block = (
+        f"\n📝 توضیحات: {escape(description_raw)}" if description_raw else ""
+    )
+    stock_text = "موجود (تحویل آنی) ✅"
     afford_note = (
-        "\n\n✅ موجودی کیف پول شما برای خرید این پلن کافی است."
+        "✅ موجودی کیف پول شما برای خرید این پلن کافی است."
         if can_afford
-        else f"\n\n⚠️ برای خرید این پلن به <b>{format_toman(price - balance)}</b> شارژ بیشتر نیاز دارید."
+        else f"⚠️ برای خرید این پلن به <b>{format_toman(price - balance)}</b> شارژ بیشتر نیاز دارید."
     )
 
-    text = (
-        f"📦 <b>{escape(plan['name'])}</b>"
-        f"{desc}\n\n"
-        f"💵 قیمت: <b>{format_toman(price)}</b>\n"
-        f"📅 مدت اعتبار: <b>{plan['duration_days']} روز</b>\n"
-        f"🔐 سقف دریافت کد 2FA: <b>{_format_2fa_limit(int(plan['max_2fa_requests']))}</b>\n"
-        f"📊 وضعیت موجودی: <b>{stock_text}</b>\n"
-        f"💰 موجودی کیف پول شما: <b>{format_toman(balance)}</b>"
-        f"{afford_note}"
+    plan_template = await db.get_setting(
+        "plan_detail_template", DEFAULT_PLAN_DETAIL_TEMPLATE
+    )
+    text = render_template(
+        plan_template,
+        {
+            "title": f"<b>{escape(title_plain)}</b>",
+            "category_name": escape(plan.get("category_name") or ""),
+            "plan_name": escape(plan["name"]),
+            "description": escape(description_raw),
+            "description_block": description_block,
+            "price": f"<b>{format_toman(price)}</b>",
+            "duration_days": f"<b>{plan['duration_days']}</b>",
+            "twofa_limit": f"<b>{_format_2fa_limit(int(plan['max_2fa_requests']))}</b>",
+            "stock_status": f"<b>{stock_text}</b>",
+            "balance": f"<b>{format_toman(balance)}</b>",
+            "afford_note": afford_note,
+        },
     )
     if callback.message:
         await callback.message.edit_text(
             text,
-            reply_markup=plan_detail_kb(plan_id, in_stock=in_stock, can_afford=can_afford),
+            reply_markup=plan_detail_kb(
+                plan_id,
+                category_id=int(plan["category_id"]) if plan.get("category_id") is not None else None,
+                in_stock=in_stock,
+                can_afford=can_afford,
+            ),
         )
     await callback.answer()
 
@@ -249,7 +361,7 @@ async def _send_orders_view(
         if isinstance(target, CallbackQuery):
             if edit and target.message:
                 await target.message.edit_text(text)
-            else:
+            elif target.message:
                 await target.message.answer(text)
             await target.answer()
         else:
@@ -261,7 +373,7 @@ async def _send_orders_view(
     if isinstance(target, CallbackQuery):
         if edit and target.message:
             await target.message.edit_text(text, reply_markup=kb)
-        else:
+        elif target.message:
             await target.message.answer(text, reply_markup=kb)
         await target.answer()
     else:
@@ -424,7 +536,155 @@ async def cb_order_2fa(
     await callback.answer("درخواست به ادمین ارسال شد ✅")
 
 
-# ---------- Wallet & Top-up Flow ----------
+# ---------- Wallet & Two-step Card-to-Card Payment Flow ----------
+
+
+def _topup_back_cb(data: dict[str, Any]) -> str:
+    plan_id = data.get("back_to_plan_id")
+    if plan_id is not None:
+        return f"plan:view:{int(plan_id)}"
+    return "wallet:menu"
+
+
+async def _send_wallet_view(
+    target: Message | CallbackQuery, db: Database, user_id: int, *, edit: bool = False
+) -> None:
+    user = await db.get_user(user_id)
+    if not user:
+        return
+    min_topup = int(await db.get_setting("min_topup", "50000"))
+    text = (
+        f"💰 <b>کیف پول شما</b>\n\n"
+        f"موجودی فعلی: <b>{format_toman(int(user['balance']))}</b>\n"
+        f"حداقل مبلغ شارژ: <b>{format_toman(min_topup)}</b>\n\n"
+        "برای افزایش موجودی از دکمه زیر استفاده کنید:"
+    )
+    if isinstance(target, CallbackQuery):
+        if edit and target.message:
+            await target.message.edit_text(text, reply_markup=wallet_menu_kb())
+        elif target.message:
+            await target.message.answer(text, reply_markup=wallet_menu_kb())
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=wallet_menu_kb())
+
+
+async def _send_topup_amounts_view(
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    db: Database,
+    *,
+    edit: bool = False,
+) -> None:
+    data = await state.get_data()
+    back_cb = _topup_back_cb(data)
+    min_topup = int(await db.get_setting("min_topup", "50000"))
+    await state.set_state(TopUpStates.choosing_amount)
+    text = (
+        "💸 <b>مبلغ مورد نظر را برای شارژ کیف پول انتخاب کنید:</b>\n"
+        f"(حداقل مبلغ: <b>{format_toman(min_topup)}</b>)"
+    )
+    kb = topup_confirm_amount_kb(back_cb=back_cb)
+    if isinstance(target, CallbackQuery):
+        if edit and target.message:
+            await target.message.edit_text(text, reply_markup=kb)
+        elif target.message:
+            await target.message.answer(text, reply_markup=kb)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+def _format_payment_info_text(
+    template: str, amount_toman: int, card_number: str, card_holder: str
+) -> str:
+    amount_rial = amount_toman * 10
+    card_clean = card_number.replace("-", "").replace(" ", "")
+    return render_template(
+        template,
+        {
+            "amount_toman": f"<b>{amount_toman:,}</b>",
+            "amount_rial": f"{amount_rial:,}",
+            "card_number": f"<code>{escape(card_clean)}</code>",
+            "card_holder": f"<b>{escape(card_holder)}</b>",
+        },
+    )
+
+
+async def _show_card_instructions(
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    db: Database,
+    amount: int,
+) -> None:
+    min_topup = int(await db.get_setting("min_topup", "50000"))
+    if amount < min_topup:
+        msg = f"⚠️ حداقل مبلغ شارژ <b>{format_toman(min_topup)}</b> است. لطفاً مبلغ معتبر وارد کنید."
+        if isinstance(target, CallbackQuery):
+            await target.answer(f"حداقل مبلغ شارژ {format_toman(min_topup)} است.", show_alert=True)
+        else:
+            await target.answer(msg, reply_markup=back_prev_reply_kb())
+        return
+
+    card_number = await db.get_setting("card_number", "تنظیم نشده")
+    card_holder = await db.get_setting("card_holder", "تنظیم نشده")
+    template = await db.get_setting(
+        "payment_info_template", DEFAULT_PAYMENT_INFO_TEMPLATE
+    )
+
+    text = _format_payment_info_text(template, amount, card_number, card_holder)
+    kb = payment_info_kb(card_number, amount)
+
+    if isinstance(target, CallbackQuery) and target.message:
+        try:
+            await target.message.delete()
+        except Exception:
+            pass
+        await target.message.answer(
+            "💳 مشخصات واریز آماده است 👇",
+            reply_markup=cancel_payment_reply_kb(),
+        )
+        pay_msg = await target.message.answer(text, reply_markup=kb)
+        await target.answer()
+    elif isinstance(target, Message):
+        await target.answer(
+            "💳 مشخصات واریز آماده است 👇",
+            reply_markup=cancel_payment_reply_kb(),
+        )
+        pay_msg = await target.answer(text, reply_markup=kb)
+    else:
+        return
+
+    await state.update_data(amount=amount, payment_msg_id=pay_msg.message_id)
+    await state.set_state(TopUpStates.viewing_payment)
+
+
+async def _ask_cancel_payment_confirmation(
+    target: Message | CallbackQuery, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    payment_msg_id = data.get("payment_msg_id")
+    await state.set_state(TopUpStates.confirming_cancel_payment)
+    text = (
+        "⚠️ <b>لغو پرداخت و بازگشت؟</b>\n\n"
+        "هر پرداختی که با این روش فعلی داشتید از بین خواهد رفت!"
+    )
+    kb = confirm_cancel_payment_kb()
+    msg_obj = target.message if isinstance(target, CallbackQuery) else target
+    if msg_obj:
+        if payment_msg_id:
+            try:
+                await msg_obj.answer(
+                    text,
+                    reply_markup=kb,
+                    reply_to_message_id=int(payment_msg_id),
+                )
+            except Exception:
+                await msg_obj.answer(text, reply_markup=kb)
+        else:
+            await msg_obj.answer(text, reply_markup=kb)
+    if isinstance(target, CallbackQuery):
+        await target.answer()
 
 
 @router.message(F.text == BTN_WALLET)
@@ -433,84 +693,215 @@ async def msg_wallet(message: Message, state: FSMContext, db: Database) -> None:
     user = await _ensure_user(message, db)
     if not user:
         return
-
-    min_topup = int(await db.get_setting("min_topup", "50000"))
-    text = (
-        f"💰 <b>کیف پول شما</b>\n\n"
-        f"موجودی فعلی: <b>{format_toman(int(user['balance']))}</b>\n"
-        f"حداقل مبلغ شارژ: <b>{format_toman(min_topup)}</b>\n\n"
-        "برای افزایش موجودی از دکمه زیر استفاده کنید:"
-    )
-    await message.answer(text, reply_markup=wallet_menu_kb())
+    await _send_wallet_view(message, db, user["user_id"], edit=False)
 
 
-@router.callback_query(F.data == "wallet:topup")
-async def cb_wallet_topup(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+@router.callback_query(F.data == "wallet:menu")
+async def cb_wallet_menu(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    await state.clear()
     user = await _ensure_user(callback, db)
     if not user:
         return
-
-    min_topup = int(await db.get_setting("min_topup", "50000"))
-    await state.set_state(TopUpStates.waiting_amount)
-    text = (
-        f"💳 <b>شارژ کیف پول (کارت به کارت)</b>\n\n"
-        f"مبلغ مورد نظر برای شارژ را به <b>تومان</b> وارد کنید یا یکی از گزینه‌های زیر را بزنید:\n"
-        f"(حداقل مبلغ: <b>{format_toman(min_topup)}</b>)"
-    )
-    if callback.message:
-        await callback.message.answer(text, reply_markup=topup_confirm_amount_kb())
-    await callback.answer()
+    await _send_wallet_view(callback, db, user["user_id"], edit=True)
 
 
-async def _show_card_instructions(
-    target: Message | CallbackQuery, state: FSMContext, db: Database, amount: int
+@router.callback_query(F.data == "wallet:topup")
+async def cb_wallet_topup(
+    callback: CallbackQuery, state: FSMContext, db: Database
 ) -> None:
-    min_topup = int(await db.get_setting("min_topup", "50000"))
-    if amount < min_topup:
-        msg = f"⚠️ حداقل مبلغ شارژ <b>{format_toman(min_topup)}</b> است. لطفاً مبلغ معتبر وارد کنید."
-        if isinstance(target, CallbackQuery):
-            await target.answer(f"حداقل مبلغ شارژ {format_toman(min_topup)} است.", show_alert=True)
-        else:
-            await target.answer(msg, reply_markup=cancel_inline_kb())
+    user = await _ensure_user(callback, db)
+    if not user:
         return
-
-    card_number = await db.get_setting("card_number", "تنظیم نشده")
-    card_holder = await db.get_setting("card_holder", "تنظیم نشده")
-
-    await state.update_data(amount=amount)
-    await state.set_state(TopUpStates.waiting_receipt)
-
-    text = (
-        f"💳 <b>اطلاعات واریز کارت به کارت</b>\n\n"
-        f"💵 مبلغ قابل واریز: <b>{format_toman(amount)}</b>\n"
-        f"🔢 شماره کارت: <code>{escape(card_number)}</code>\n"
-        f"👤 به نام: <b>{escape(card_holder)}</b>\n\n"
-        "پس از واریز، <b>تصویر یا فایل رسید پرداخت</b> را همین‌جا ارسال کنید.\n"
-        "(می‌توانید شماره پیگیری را در کپشن رسید بنویسید.)"
-    )
-    if isinstance(target, CallbackQuery) and target.message:
-        await target.message.edit_text(text, reply_markup=cancel_inline_kb())
-        await target.answer()
-    elif isinstance(target, Message):
-        await target.answer(text, reply_markup=cancel_inline_kb())
+    await state.update_data(back_to_plan_id=None)
+    await _send_topup_amounts_view(callback, state, db, edit=True)
 
 
-@router.callback_query(TopUpStates.waiting_amount, F.data.startswith("topup:preset:"))
-async def cb_topup_preset(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+@router.callback_query(F.data.startswith("wallet:topup:"))
+async def cb_wallet_topup_for_plan(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    user = await _ensure_user(callback, db)
+    if not user:
+        return
+    plan_id = int(callback.data.split(":")[2])
+    await state.update_data(back_to_plan_id=plan_id)
+    await _send_topup_amounts_view(callback, state, db, edit=True)
+
+
+@router.callback_query(TopUpStates.choosing_amount, F.data.startswith("topup:preset:"))
+async def cb_topup_preset(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
     amount = int(callback.data.split(":")[2])
     await _show_card_instructions(callback, state, db, amount)
 
 
+@router.callback_query(TopUpStates.choosing_amount, F.data == "topup:custom")
+async def cb_topup_custom(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+    min_topup = int(await db.get_setting("min_topup", "50000"))
+    await state.set_state(TopUpStates.waiting_amount)
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+        await callback.message.answer(
+            f"💸 <b>مبلغ را وارد کنید:</b>\n(به تومان — حداقل: <b>{format_toman(min_topup)}</b>)",
+            reply_markup=back_prev_reply_kb(),
+        )
+    await callback.answer()
+
+
+@router.message(TopUpStates.waiting_amount, F.text == BTN_BACK_PREV)
+async def msg_topup_custom_back(
+    message: Message, state: FSMContext, db: Database, settings: Settings
+) -> None:
+    await message.answer(
+        "↩️ بازگشت به انتخاب مبلغ",
+        reply_markup=main_menu_kb(is_admin=settings.is_admin(message.from_user.id)),
+    )
+    await _send_topup_amounts_view(message, state, db, edit=False)
+
+
 @router.message(TopUpStates.waiting_amount, F.text)
-async def msg_topup_amount(message: Message, state: FSMContext, db: Database) -> None:
+async def msg_topup_amount(
+    message: Message, state: FSMContext, db: Database
+) -> None:
     amount = parse_positive_int(message.text or "")
     if amount is None:
         await message.answer(
             "⚠️ لطفاً مبلغ را فقط به صورت عدد (تومان) وارد کنید، مثلاً: <code>150000</code>",
-            reply_markup=cancel_inline_kb(),
+            reply_markup=back_prev_reply_kb(),
         )
         return
     await _show_card_instructions(message, state, db, amount)
+
+
+@router.callback_query(TopUpStates.viewing_payment, F.data == "topup:back_to_amounts")
+async def cb_topup_back_to_amounts(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await _ask_cancel_payment_confirmation(callback, state)
+
+
+@router.message(TopUpStates.viewing_payment, F.text == BTN_CANCEL_PAYMENT)
+async def msg_topup_cancel_payment_btn(
+    message: Message, state: FSMContext
+) -> None:
+    await _ask_cancel_payment_confirmation(message, state)
+
+
+@router.callback_query(TopUpStates.confirming_cancel_payment, F.data == "topup:cancel_no")
+async def cb_topup_cancel_no(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await state.set_state(TopUpStates.viewing_payment)
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+    await callback.answer("ادامه پرداخت")
+
+
+@router.callback_query(TopUpStates.confirming_cancel_payment, F.data == "topup:cancel_yes")
+async def cb_topup_cancel_yes(
+    callback: CallbackQuery, bot: Bot, state: FSMContext, db: Database, settings: Settings
+) -> None:
+    data = await state.get_data()
+    payment_msg_id = data.get("payment_msg_id")
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+        if payment_msg_id:
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=callback.message.chat.id,
+                    message_id=int(payment_msg_id),
+                    reply_markup=None,
+                )
+            except Exception:
+                pass
+        await callback.message.answer(
+            "↩️ پرداخت لغو شد.",
+            reply_markup=main_menu_kb(is_admin=settings.is_admin(callback.from_user.id)),
+        )
+        await _send_topup_amounts_view(callback.message, state, db, edit=False)
+    await callback.answer("پرداخت لغو شد")
+
+
+@router.message(TopUpStates.confirming_cancel_payment, F.text == BTN_CANCEL_PAYMENT)
+async def msg_topup_cancel_confirm_again(message: Message) -> None:
+    await message.answer(
+        "لطفاً یکی از گزینه‌های «✅ بله» یا «❌ خیر» را انتخاب کنید.",
+        reply_markup=cancel_payment_reply_kb(),
+    )
+
+
+@router.message(TopUpStates.viewing_payment)
+async def msg_topup_viewing_payment_invalid(message: Message) -> None:
+    await message.answer(
+        "⚠️ لطفاً از دکمه «ارسال رسید پرداخت» یا «❌ لغو پرداخت و بازگشت» استفاده کنید.",
+        reply_markup=cancel_payment_reply_kb(),
+    )
+
+
+@router.callback_query(TopUpStates.viewing_payment, F.data == "topup:send_receipt")
+async def cb_topup_send_receipt(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    if int(data.get("amount", 0)) <= 0:
+        await state.clear()
+        await callback.answer("نشست منقضی شده است. لطفاً دوباره شروع کنید.", show_alert=True)
+        return
+
+    await state.set_state(TopUpStates.waiting_receipt)
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(
+            "لطفا تصویر رسید پرداخت خود را ارسال نمایید: 👇",
+            reply_markup=cancel_receipt_reply_kb(),
+        )
+    await callback.answer()
+
+
+@router.message(TopUpStates.waiting_receipt, F.text == BTN_CANCEL_RECEIPT)
+async def msg_topup_cancel_receipt(
+    message: Message, state: FSMContext, db: Database, settings: Settings
+) -> None:
+    data = await state.get_data()
+    amount = int(data.get("amount", 0))
+    if amount <= 0:
+        await state.clear()
+        await message.answer(
+            "↩️ ارسال رسید لغو شد.",
+            reply_markup=main_menu_kb(is_admin=settings.is_admin(message.from_user.id)),
+        )
+        return
+
+    card_number = await db.get_setting("card_number", "تنظیم نشده")
+    card_holder = await db.get_setting("card_holder", "تنظیم نشده")
+    template = await db.get_setting(
+        "payment_info_template", DEFAULT_PAYMENT_INFO_TEMPLATE
+    )
+    await message.answer(
+        "↩️ ارسال رسید لغو شد.",
+        reply_markup=cancel_payment_reply_kb(),
+    )
+    pay_msg = await message.answer(
+        _format_payment_info_text(template, amount, card_number, card_holder),
+        reply_markup=payment_info_kb(card_number, amount),
+    )
+    await state.update_data(payment_msg_id=pay_msg.message_id)
+    await state.set_state(TopUpStates.viewing_payment)
 
 
 @router.message(TopUpStates.waiting_receipt, F.photo | F.document)
@@ -526,7 +917,10 @@ async def msg_topup_receipt(
     amount = int(data.get("amount", 0))
     if amount <= 0:
         await state.clear()
-        await message.answer("⚠️ مشکلی پیش آمد. لطفاً دوباره فرآیند شارژ را شروع کنید.")
+        await message.answer(
+            "⚠️ مشکلی پیش آمد. لطفاً دوباره فرآیند شارژ را شروع کنید.",
+            reply_markup=main_menu_kb(is_admin=settings.is_admin(message.from_user.id)),
+        )
         return
 
     if message.photo:
@@ -572,15 +966,16 @@ async def msg_topup_receipt(
     await message.answer(
         f"✅ رسید پرداخت شما با شماره پیگیری <code>#{topup_id}</code> ثبت شد.\n"
         f"💵 مبلغ: <b>{format_toman(amount)}</b>\n\n"
-        "پس از بررسی و تایید توسط ادمین، کیف پول شما شارژ شده و به شما اطلاع داده می‌شود."
+        "پس از بررسی و تایید توسط ادمین، کیف پول شما شارژ شده و به شما اطلاع داده می‌شود.",
+        reply_markup=main_menu_kb(is_admin=settings.is_admin(message.from_user.id)),
     )
 
 
 @router.message(TopUpStates.waiting_receipt)
 async def msg_topup_receipt_invalid(message: Message) -> None:
     await message.answer(
-        "⚠️ لطفاً <b>تصویر یا فایل رسید پرداخت</b> را ارسال کنید یا دکمه انصراف را بزنید.",
-        reply_markup=cancel_inline_kb(),
+        "⚠️ لطفاً <b>تصویر یا فایل رسید پرداخت</b> را ارسال کنید یا دکمه «لغو ارسال رسید و بازگشت» را بزنید.",
+        reply_markup=cancel_receipt_reply_kb(),
     )
 
 

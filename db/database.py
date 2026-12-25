@@ -61,6 +61,38 @@ DEFAULT_RULES_MESSAGE = (
     "۵. در صورت بروز مشکل با پشتیبانی در ارتباط باشید."
 )
 
+DEFAULT_PAYMENT_INFO_TEMPLATE = (
+    "لطفا مبلغ {amount_toman} تومان ({amount_rial} ریال) به کارت زیر واریز نمایید. 👇\n\n"
+    "====================\n"
+    "{card_number}\n"
+    "{card_holder}\n"
+    "====================\n\n"
+    "🌅 عکس رسید خود را در مرحله بعد ارسال نمایید.\n\n"
+    "⚠️ امکان برداشت وجه از کیف پول نیست.\n"
+    "⚠️ مسئولیت واریز اشتباهی با شماست."
+)
+
+DEFAULT_PLAN_DETAIL_TEMPLATE = (
+    "📦 {title}{description_block}\n\n"
+    "💵 قیمت: {price}\n"
+    "📅 مدت اعتبار: {duration_days} روز\n"
+    "🔐 سقف دریافت کد 2FA: {twofa_limit}\n"
+    "📊 وضعیت موجودی: {stock_status}\n"
+    "💰 موجودی کیف پول شما: {balance}\n\n"
+    "{afford_note}"
+)
+
+DEFAULT_SETTINGS_MAP: dict[str, str] = {
+    "card_number": "تنظیم نشده",
+    "card_holder": "تنظیم نشده",
+    "support_username": "@support",
+    "min_topup": "50000",
+    "welcome_message": DEFAULT_WELCOME_MESSAGE,
+    "rules_message": DEFAULT_RULES_MESSAGE,
+    "payment_info_template": DEFAULT_PAYMENT_INFO_TEMPLATE,
+    "plan_detail_template": DEFAULT_PLAN_DETAIL_TEMPLATE,
+}
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
@@ -78,13 +110,26 @@ CREATE TABLE IF NOT EXISTS settings (
     value       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS categories (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL,
+    description   TEXT NOT NULL DEFAULT '',
+    button_style  TEXT NOT NULL DEFAULT '',
+    sort_order    INTEGER NOT NULL DEFAULT 0,
+    is_active     INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS plans (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    category_id       INTEGER REFERENCES categories(id) ON DELETE SET NULL,
     name              TEXT NOT NULL,
     description       TEXT NOT NULL DEFAULT '',
     price             INTEGER NOT NULL CHECK (price >= 0),
     duration_days     INTEGER NOT NULL DEFAULT 30,
     max_2fa_requests  INTEGER NOT NULL DEFAULT 0 CHECK (max_2fa_requests >= 0),
+    button_style      TEXT NOT NULL DEFAULT '',
+    sort_order        INTEGER NOT NULL DEFAULT 0,
     is_active         INTEGER NOT NULL DEFAULT 1,
     created_at        TEXT NOT NULL
 );
@@ -179,15 +224,9 @@ class Database:
         await self._conn.execute("PRAGMA busy_timeout = 5000;")
         await self._conn.executescript(SCHEMA_SQL)
         await self._migrate_accounts_table()
+        await self._migrate_categories_and_plans()
 
-        defaults = {
-            "card_number": "تنظیم نشده",
-            "card_holder": "تنظیم نشده",
-            "support_username": "@support",
-            "min_topup": "50000",
-            "welcome_message": DEFAULT_WELCOME_MESSAGE,
-            "rules_message": DEFAULT_RULES_MESSAGE,
-        }
+        defaults = dict(DEFAULT_SETTINGS_MAP)
         if default_settings:
             defaults.update(default_settings)
 
@@ -245,6 +284,61 @@ class Database:
             finally:
                 await self.conn.execute("PRAGMA foreign_keys = ON;")
 
+    async def _migrate_categories_and_plans(self) -> None:
+        """Add category/style/sort columns to legacy plans table and group orphan plans."""
+        async with self.conn.execute("PRAGMA table_info(plans)") as cur:
+            cols = {str(row["name"]) for row in await cur.fetchall()}
+
+        altered = False
+        if "category_id" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE plans ADD COLUMN category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL"
+            )
+            altered = True
+        if "button_style" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE plans ADD COLUMN button_style TEXT NOT NULL DEFAULT ''"
+            )
+            altered = True
+        if "sort_order" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE plans ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+            )
+            altered = True
+
+        # Only auto-group orphan plans if there are plans with NULL category_id
+        async with self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM plans WHERE category_id IS NULL"
+        ) as cur:
+            orphan_count = int((await cur.fetchone())["cnt"])
+
+        if orphan_count > 0:
+            async with self.conn.execute(
+                "SELECT id FROM categories ORDER BY sort_order ASC, id ASC LIMIT 1"
+            ) as cur:
+                cat_row = await cur.fetchone()
+            if cat_row:
+                default_cat_id = int(cat_row["id"])
+            else:
+                cur = await self.conn.execute(
+                    """
+                    INSERT INTO categories(name, description, button_style, sort_order, is_active, created_at)
+                    VALUES (?, '', 'danger', 1, 1, ?)
+                    """,
+                    ("ویندسکرایب پرو", utc_now_iso()),
+                )
+                default_cat_id = int(cur.lastrowid)
+
+            await self.conn.execute(
+                "UPDATE plans SET category_id = ? WHERE category_id IS NULL",
+                (default_cat_id,),
+            )
+
+        if altered:
+            await self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_plans_category ON plans(category_id, is_active, sort_order, price)"
+            )
+
     async def close(self) -> None:
         if self._conn is not None:
             await self._conn.close()
@@ -256,7 +350,7 @@ class Database:
             raise RuntimeError("Database is not connected")
         return self._conn
 
-    # ---------- Settings ----------
+        # ---------- Settings ----------
 
     async def get_setting(self, key: str, default: str = "") -> str:
         async with self.conn.execute(
@@ -366,7 +460,81 @@ class Database:
         )
         return cur.rowcount > 0
 
-    # ---------- Plans ----------
+    # ---------- Categories (Product Types) ----------
+
+    async def create_category(
+        self,
+        name: str,
+        description: str = "",
+        button_style: str = "",
+        sort_order: int = 0,
+    ) -> int:
+        cur = await self.conn.execute(
+            """
+            INSERT INTO categories(name, description, button_style, sort_order, is_active, created_at)
+            VALUES (?, ?, ?, ?, 1, ?)
+            """,
+            (name.strip(), description.strip(), button_style.strip(), int(sort_order), utc_now_iso()),
+        )
+        return int(cur.lastrowid)
+
+    async def get_category(self, category_id: int) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            """
+            SELECT c.*,
+                   COUNT(DISTINCT p.id) AS plans_count,
+                   COUNT(DISTINCT CASE WHEN p.is_active = 1 THEN p.id END) AS active_plans_count
+            FROM categories c
+            LEFT JOIN plans p ON p.category_id = c.id
+            WHERE c.id = ?
+            GROUP BY c.id
+            """,
+            (category_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def list_categories(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+        where = "WHERE c.is_active = 1" if active_only else ""
+        async with self.conn.execute(
+            f"""
+            SELECT c.*,
+                   COUNT(DISTINCT p.id) AS plans_count,
+                   COUNT(DISTINCT CASE WHEN p.is_active = 1 THEN p.id END) AS active_plans_count
+            FROM categories c
+            LEFT JOIN plans p ON p.category_id = c.id
+            {where}
+            GROUP BY c.id
+            ORDER BY c.sort_order ASC, c.id ASC
+            """
+        ) as cur:
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def update_category_field(self, category_id: int, field: str, value: Any) -> bool:
+        allowed = {"name", "description", "button_style", "sort_order", "is_active"}
+        if field not in allowed:
+            raise ValueError(f"Unsupported category field: {field}")
+        cur = await self.conn.execute(
+            f"UPDATE categories SET {field} = ? WHERE id = ?", (value, category_id)
+        )
+        return cur.rowcount > 0
+
+    async def delete_category(self, category_id: int) -> tuple[bool, str]:
+        async with self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM plans WHERE category_id = ?", (category_id,)
+        ) as cur:
+            plans_cnt = int((await cur.fetchone())["cnt"])
+        if plans_cnt > 0:
+            return (
+                False,
+                "این نوع محصول دارای پلن/قیمت زیرمجموعه است. ابتدا آن‌ها را حذف یا به دسته دیگری منتقل کنید، یا این دسته را غیرفعال نمایید.",
+            )
+
+        cur = await self.conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
+        return (cur.rowcount > 0, "نوع محصول حذف شد." if cur.rowcount > 0 else "نوع محصول یافت نشد.")
+
+    # ---------- Plans (Variants inside a Category) ----------
 
     async def create_plan(
         self,
@@ -375,13 +543,39 @@ class Database:
         duration_days: int = 30,
         max_2fa_requests: int = 0,
         description: str = "",
+        category_id: int | None = None,
+        button_style: str = "",
+        sort_order: int = 0,
     ) -> int:
+        if category_id is None:
+            async with self.conn.execute(
+                "SELECT id FROM categories ORDER BY sort_order ASC, id ASC LIMIT 1"
+            ) as cur:
+                cat = await cur.fetchone()
+            if cat:
+                category_id = int(cat["id"])
+            else:
+                category_id = await self.create_category("ویندسکرایب پرو", button_style="danger")
+
         cur = await self.conn.execute(
             """
-            INSERT INTO plans(name, description, price, duration_days, max_2fa_requests, is_active, created_at)
-            VALUES (?, ?, ?, ?, ?, 1, ?)
+            INSERT INTO plans(
+                category_id, name, description, price, duration_days,
+                max_2fa_requests, button_style, sort_order, is_active, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
             """,
-            (name.strip(), description.strip(), price, duration_days, max_2fa_requests, utc_now_iso()),
+            (
+                category_id,
+                name.strip(),
+                description.strip(),
+                price,
+                duration_days,
+                max_2fa_requests,
+                button_style.strip(),
+                int(sort_order),
+                utc_now_iso(),
+            ),
         )
         return int(cur.lastrowid)
 
@@ -389,8 +583,11 @@ class Database:
         async with self.conn.execute(
             """
             SELECT p.*,
+                   c.name AS category_name,
+                   c.is_active AS category_is_active,
                    COUNT(o.id) AS sold_count
             FROM plans p
+            LEFT JOIN categories c ON c.id = p.category_id
             LEFT JOIN orders o ON o.plan_id = p.id
             WHERE p.id = ?
             GROUP BY p.id
@@ -400,24 +597,46 @@ class Database:
             row = await cur.fetchone()
             return dict(row) if row else None
 
-    async def list_plans(self, *, active_only: bool = False) -> list[dict[str, Any]]:
-        where = "WHERE p.is_active = 1" if active_only else ""
+    async def list_plans(
+        self, *, active_only: bool = False, category_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if active_only:
+            clauses.append("p.is_active = 1")
+        if category_id is not None:
+            clauses.append("p.category_id = ?")
+            params.append(category_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         async with self.conn.execute(
             f"""
             SELECT p.*,
+                   c.name AS category_name,
                    COUNT(o.id) AS sold_count
             FROM plans p
+            LEFT JOIN categories c ON c.id = p.category_id
             LEFT JOIN orders o ON o.plan_id = p.id
             {where}
             GROUP BY p.id
-            ORDER BY p.price ASC, p.id ASC
-            """
+            ORDER BY p.sort_order ASC, p.price ASC, p.id ASC
+            """,
+            params,
         ) as cur:
             rows = await cur.fetchall()
             return [dict(r) for r in rows]
 
     async def update_plan_field(self, plan_id: int, field: str, value: Any) -> bool:
-        allowed = {"name", "description", "price", "duration_days", "max_2fa_requests", "is_active"}
+        allowed = {
+            "category_id",
+            "name",
+            "description",
+            "price",
+            "duration_days",
+            "max_2fa_requests",
+            "button_style",
+            "sort_order",
+            "is_active",
+        }
         if field not in allowed:
             raise ValueError(f"Unsupported field: {field}")
         cur = await self.conn.execute(
@@ -534,13 +753,30 @@ class Database:
                     raise PurchaseError("blocked", "دسترسی حساب شما محدود شده است.")
 
                 async with self.conn.execute(
-                    "SELECT id, name, price, max_2fa_requests, is_active FROM plans WHERE id = ?",
+                    """
+                    SELECT p.id, p.name, p.price, p.max_2fa_requests, p.is_active,
+                           c.name AS category_name,
+                           c.is_active AS category_is_active
+                    FROM plans p
+                    LEFT JOIN categories c ON c.id = p.category_id
+                    WHERE p.id = ?
+                    """,
                     (plan_id,),
                 ) as cur:
                     plan_row = await cur.fetchone()
-                if not plan_row or not plan_row["is_active"]:
+                if (
+                    not plan_row
+                    or not plan_row["is_active"]
+                    or (plan_row["category_is_active"] is not None and not plan_row["category_is_active"])
+                ):
                     await self.conn.execute("ROLLBACK")
                     raise PurchaseError("plan_unavailable", "این پلن در حال حاضر فعال نیست.")
+
+                display_name = (
+                    f"{plan_row['category_name']} — {plan_row['name']}"
+                    if plan_row["category_name"]
+                    else str(plan_row["name"])
+                )
 
                 price = int(plan_row["price"])
                 balance = int(user_row["balance"])
@@ -590,7 +826,7 @@ class Database:
                         user_id,
                         plan_id,
                         int(acc_row["id"]),
-                        str(plan_row["name"]),
+                        str(display_name),
                         price,
                         int(plan_row["max_2fa_requests"]),
                         now,
@@ -600,13 +836,13 @@ class Database:
                 await self.conn.execute(
                     "INSERT INTO wallet_logs(user_id, delta, reason, actor_id, created_at) "
                     "VALUES (?, ?, ?, ?, ?)",
-                    (user_id, -price, f"خرید سفارش #{order_id} ({plan_row['name']})", user_id, now),
+                    (user_id, -price, f"خرید سفارش #{order_id} ({display_name})", user_id, now),
                 )
                 await self.conn.execute("COMMIT")
 
                 return PurchaseResult(
                     order_id=order_id,
-                    plan_name=str(plan_row["name"]),
+                    plan_name=str(display_name),
                     price_paid=price,
                     new_balance=new_balance,
                     username=str(acc_row["username"]),
