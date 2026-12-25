@@ -1066,9 +1066,13 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
             cb.message.answer = AsyncMock()
             return cb
 
-        # 1. Code with only 2s left MUST be refused without consuming quota or trapping cooldown
+        # 1. Threshold is 15s: code with 15s left MUST be refused with live countdown & no quota burn
+        self.assertEqual(user_handlers._MIN_TOTP_REMAINING_SECONDS, 15)
         cb_exp = make_cb()
-        with patch("handlers.user.generate_totp_code", return_value=("111111", 2)):
+        countdown_msg = MagicMock()
+        countdown_msg.edit_text = AsyncMock()
+        cb_exp.message.answer = AsyncMock(return_value=countdown_msg)
+        with patch("handlers.user.generate_totp_code", return_value=("111111", 15)):
             await user_handlers.cb_order_2fa(cb_exp, MagicMock(), self.db, settings)
         self.assertTrue(cb_exp.answer.call_args.kwargs.get("show_alert"))
         self.assertIn("کسر نشد", cb_exp.answer.call_args.args[0])
@@ -1076,10 +1080,45 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
             (await self.db.get_order_details(order.order_id))["used_2fa_requests"], 0
         )
         self.assertNotIn((1202, order.order_id), user_handlers._last_totp_request)
+        # Initial countdown message sent with 15s
+        self.assertIn("15 ثانیه", cb_exp.message.answer.call_args.args[0])
+        self.assertIn((1202, order.order_id), user_handlers._active_countdowns)
 
-        # 2. Fresh code with 25s left succeeds and uses the 1 allowed unit
+        # Tapping again while countdown is active does NOT spawn a duplicate countdown message
+        cb_exp2 = make_cb()
+        with patch("handlers.user.generate_totp_code", return_value=("111111", 14)):
+            await user_handlers.cb_order_2fa(cb_exp2, MagicMock(), self.db, settings)
+        cb_exp2.message.answer.assert_not_awaited()
+        self.assertIn("شمارش معکوس فعال است", cb_exp2.answer.call_args.args[0])
+
+        # Clean up active countdown task before testing next phase
+        await user_handlers.cancel_user_background_tasks()
+        self.assertNotIn((1202, order.order_id), user_handlers._active_countdowns)
+
+        # Verify countdown runner updates seconds down to ready message
+        clock = [100.0]
+
+        async def fake_sleep(dt: float) -> None:
+            clock[0] += dt
+
+        cd_msg = MagicMock()
+        cd_msg.edit_text = AsyncMock()
+        key = (1202, order.order_id)
+        user_handlers._active_countdowns[key] = 103.05
+        with patch("handlers.user.time.monotonic", side_effect=lambda: clock[0]), patch(
+            "handlers.user.asyncio.sleep", side_effect=fake_sleep
+        ):
+            await user_handlers._run_totp_countdown(key, order.order_id, cd_msg, 103.05, 3)
+        edited_texts = [c.args[0] for c in cd_msg.edit_text.call_args_list]
+        self.assertTrue(any("2 ثانیه" in t for t in edited_texts))
+        self.assertTrue(any("1 ثانیه" in t for t in edited_texts))
+        self.assertIn("آماده است", edited_texts[-1])
+        self.assertIsNotNone(cd_msg.edit_text.call_args_list[-1].kwargs.get("reply_markup"))
+        self.assertNotIn(key, user_handlers._active_countdowns)
+
+        # 2. Fresh code with 16s left (above 15s threshold) succeeds and uses the 1 allowed unit
         cb_ok = make_cb()
-        with patch("handlers.user.generate_totp_code", return_value=("222222", 25)):
+        with patch("handlers.user.generate_totp_code", return_value=("222222", 16)):
             await user_handlers.cb_order_2fa(cb_ok, MagicMock(), self.db, settings)
         cb_ok.message.answer.assert_awaited_once()
         self.assertEqual(

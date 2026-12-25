@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 import time
 from typing import Any
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -62,8 +70,85 @@ router.callback_query.filter(F.message.chat.type == "private")
 # Simple per-user/order anti-spam cooldown for TOTP button taps (seconds)
 _TOTP_COOLDOWN_SECONDS = 5
 # Refuse to consume quota on a code that is about to expire (seconds left)
-_MIN_TOTP_REMAINING_SECONDS = 6
+_MIN_TOTP_REMAINING_SECONDS = 15
 _last_totp_request: dict[tuple[int, int], float] = {}
+_active_countdowns: dict[tuple[int, int], float] = {}
+_user_background_tasks: set[asyncio.Task[None]] = set()
+
+
+async def cancel_user_background_tasks() -> None:
+    """Cancel and await active user background tasks (e.g. 2FA countdowns) on shutdown."""
+    tasks = list(_user_background_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _format_countdown_text(order_id: int, seconds_left: int) -> str:
+    return (
+        f"⏳ <b>کد 2FA فعلی سفارش #{order_id} در حال انقضا است</b>\n\n"
+        f"برای جلوگیری از سوختن سهمیه، از سهمیه شما کسر نشد.\n"
+        f"⏱ زمان باقی‌مانده تا آماده شدن کد جدید: <b>{seconds_left} ثانیه</b>"
+    )
+
+
+async def _run_totp_countdown(
+    key: tuple[int, int],
+    order_id: int,
+    countdown_msg: Message,
+    end_at: float,
+    initial_seconds: int,
+) -> None:
+    last_shown: int = initial_seconds
+    try:
+        while True:
+            remaining_f = end_at - time.monotonic()
+            if remaining_f <= 0:
+                break
+            await asyncio.sleep(min(1.0, max(0.05, remaining_f)))
+            remaining_f = end_at - time.monotonic()
+            if remaining_f <= 0:
+                break
+            seconds_left = min(initial_seconds, max(1, math.ceil(remaining_f)))
+            if seconds_left != last_shown:
+                try:
+                    await countdown_msg.edit_text(
+                        _format_countdown_text(order_id, seconds_left)
+                    )
+                    last_shown = seconds_left
+                except TelegramRetryAfter as exc:
+                    await asyncio.sleep(max(float(exc.retry_after), 0.5))
+                    continue
+                except TelegramForbiddenError:
+                    return
+                except TelegramBadRequest as exc:
+                    if "not modified" not in str(exc).lower():
+                        return
+                except TelegramAPIError:
+                    logger.warning(
+                        "Failed to update 2FA countdown message for order %s",
+                        order_id,
+                        exc_info=True,
+                    )
+
+        try:
+            await countdown_msg.edit_text(
+                f"✅ <b>کد 2FA جدید سفارش #{order_id} آماده است!</b>\n\n"
+                "برای دریافت کد تازه (با اعتبار کامل ۳۰ ثانیه) روی دکمه زیر بزنید:",
+                reply_markup=totp_refresh_kb(order_id),
+            )
+        except TelegramAPIError:
+            logger.warning(
+                "Failed to finalize 2FA countdown message for order %s",
+                order_id,
+                exc_info=True,
+            )
+    except asyncio.CancelledError:
+        raise
+    finally:
+        if _active_countdowns.get(key) == end_at:
+            _active_countdowns.pop(key, None)
 
 
 def _format_2fa_limit(max_req: int, used_req: int | None = None) -> str:
@@ -506,9 +591,46 @@ async def cb_order_2fa(
         has_remaining_quota = max_req <= 0 or before_used < max_req
         if remaining <= _MIN_TOTP_REMAINING_SECONDS and has_remaining_quota:
             _release_cooldown()
+            active_end = _active_countdowns.get(key)
+            now_after = time.monotonic()
+            if active_end is not None and now_after < active_end:
+                left = max(1, math.ceil(active_end - now_after))
+                await callback.answer(
+                    f"⏳ شمارش معکوس فعال است؛ لطفاً {left} ثانیه دیگر صبر کنید (از سهمیه شما کسر نشد).",
+                    show_alert=True,
+                )
+                return
+
+            end_at = now_after + remaining + 0.2
+            _active_countdowns[key] = end_at
+            countdown_msg: Message | None = None
+            if callback.message:
+                try:
+                    countdown_msg = await callback.message.answer(
+                        _format_countdown_text(order_id, remaining)
+                    )
+                except Exception:
+                    _active_countdowns.pop(key, None)
+                    logger.warning(
+                        "Failed to send 2FA countdown message for order %s",
+                        order_id,
+                        exc_info=True,
+                    )
+
+            if countdown_msg is not None:
+                task = asyncio.create_task(
+                    _run_totp_countdown(
+                        key, order_id, countdown_msg, end_at, remaining
+                    )
+                )
+                _user_background_tasks.add(task)
+                task.add_done_callback(_user_background_tasks.discard)
+            else:
+                _active_countdowns.pop(key, None)
+
             await callback.answer(
                 f"⏳ کد فعلی تا {remaining} ثانیه دیگر منقضی می‌شود و از سهمیه شما کسر نشد.\n"
-                f"لطفاً {remaining + 1} ثانیه دیگر دوباره بزنید تا کد جدید دریافت کنید.",
+                "لطفاً تا پایان شمارش معکوس صبر کنید تا کد جدید آماده شود.",
                 show_alert=True,
             )
             return

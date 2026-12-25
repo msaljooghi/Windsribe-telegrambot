@@ -14,6 +14,7 @@ from config import load_settings
 from db import Database, SQLiteStorage
 from handlers import admin_router, user_router
 from handlers.admin import cancel_background_tasks
+from handlers.user import cancel_user_background_tasks
 
 logger = logging.getLogger("main")
 
@@ -101,6 +102,7 @@ async def main() -> None:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         await cancel_background_tasks()
+        await cancel_user_background_tasks()
         await db.close()
         await bot.session.close()
 
