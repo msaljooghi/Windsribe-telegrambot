@@ -7,11 +7,13 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import BotCommand, ErrorEvent
 
 from config import load_settings
 from db import Database, SQLiteStorage
 from handlers import admin_router, user_router
+from handlers.admin import cancel_background_tasks
 
 logger = logging.getLogger("main")
 
@@ -74,7 +76,7 @@ async def main() -> None:
         token=settings.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    dp = Dispatcher(storage=SQLiteStorage(db))
+    dp = Dispatcher(storage=SQLiteStorage(db), events_isolation=SimpleEventIsolation())
 
     # Inject shared dependencies into all handlers
     dp["db"] = db
@@ -98,6 +100,7 @@ async def main() -> None:
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        await cancel_background_tasks()
         await db.close()
         await bot.session.close()
 

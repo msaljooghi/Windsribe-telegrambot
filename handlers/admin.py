@@ -119,6 +119,16 @@ class IsOtherCommandOrNavFilter(BaseFilter):
 NOT_CMD_OR_MENU = IsNotCommandOrMenuFilter()
 IN_ADMIN_STATE = IsInAdminStateFilter()
 _broadcast_lock = asyncio.Lock()
+_background_tasks: set[asyncio.Task[None]] = set()
+
+
+async def cancel_background_tasks() -> None:
+    """Cancel and wait for active background tasks (e.g. broadcasts) on shutdown."""
+    tasks = list(_background_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 router = Router(name="admin")
 router.message.filter(F.chat.type == "private")
@@ -1707,6 +1717,55 @@ async def _copy_with_retry(
     return False
 
 
+async def _run_broadcast(
+    bot: Bot,
+    user_ids: list[int],
+    from_chat_id: int,
+    message_id: int,
+    status_msg: Message,
+) -> None:
+    sent = 0
+    failed = 0
+    try:
+        for uid in user_ids:
+            ok = await _copy_with_retry(
+                bot,
+                chat_id=uid,
+                from_chat_id=from_chat_id,
+                message_id=message_id,
+            )
+            if ok:
+                sent += 1
+            else:
+                failed += 1
+            await asyncio.sleep(0.05)
+    except asyncio.CancelledError:
+        logger.info("Broadcast task cancelled (%s sent, %s failed)", sent, failed)
+        raise
+    except Exception:
+        logger.exception("Unexpected failure inside broadcast background task")
+        try:
+            await status_msg.edit_text(
+                f"⚠️ ارسال همگانی با خطای غیرمنتظره متوقف شد.\n"
+                f"ارسال موفق تا قبل از توقف: <b>{sent}</b>\n"
+                f"ناموفق: <b>{failed}</b>",
+                reply_markup=admin_back_kb(),
+            )
+        except TelegramAPIError:
+            logger.warning("Failed to update error broadcast status message", exc_info=True)
+        return
+
+    try:
+        await status_msg.edit_text(
+            f"✅ ارسال همگانی به پایان رسید.\n"
+            f"ارسال موفق: <b>{sent}</b>\n"
+            f"ناموفق (بلاک/خطا): <b>{failed}</b>",
+            reply_markup=admin_back_kb(),
+        )
+    except TelegramAPIError:
+        logger.warning("Failed to update final broadcast status message", exc_info=True)
+
+
 @router.callback_query(
     AdminBroadcastStates.confirming_send, F.data == "adm:broadcast:confirm"
 )
@@ -1726,41 +1785,30 @@ async def cb_admin_broadcast_confirm(
         await state.clear()
 
     user_ids = await db.get_all_user_ids()
-    await callback.answer("ارسال همگانی آغاز شد")
+    await callback.answer("ارسال همگانی در پس‌زمینه آغاز شد")
     if callback.message:
         status_msg = await callback.message.edit_text(
-            f"⏳ در حال ارسال پیام به {len(user_ids)} کاربر..."
+            f"⏳ در حال ارسال پیام به {len(user_ids)} کاربر در پس‌زمینه...\n"
+            "می‌توانید هم‌زمان از ربات استفاده کنید."
         )
     else:
         status_msg = await bot.send_message(
             callback.from_user.id,
-            f"⏳ در حال ارسال پیام به {len(user_ids)} کاربر...",
+            f"⏳ در حال ارسال پیام به {len(user_ids)} کاربر در پس‌زمینه...\n"
+            "می‌توانید هم‌زمان از ربات استفاده کنید.",
         )
 
-    sent = 0
-    failed = 0
-    for uid in user_ids:
-        ok = await _copy_with_retry(
+    task = asyncio.create_task(
+        _run_broadcast(
             bot,
-            chat_id=uid,
+            user_ids=user_ids,
             from_chat_id=int(from_chat_id),
             message_id=int(message_id),
+            status_msg=status_msg,
         )
-        if ok:
-            sent += 1
-        else:
-            failed += 1
-        await asyncio.sleep(0.05)
-
-    try:
-        await status_msg.edit_text(
-            f"✅ ارسال همگانی به پایان رسید.\n"
-            f"ارسال موفق: <b>{sent}</b>\n"
-            f"ناموفق (بلاک/خطا): <b>{failed}</b>",
-            reply_markup=admin_back_kb(),
-        )
-    except TelegramAPIError:
-        logger.warning("Failed to update final broadcast status message", exc_info=True)
+    )
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 @router.callback_query(F.data.in_({"adm:broadcast:confirm", "adm:broadcast:cancel"}))

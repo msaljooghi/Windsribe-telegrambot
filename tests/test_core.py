@@ -657,11 +657,15 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
             cb.message.edit_text = AsyncMock(return_value=status_msg)
             return cb
 
+        from handlers.admin import _background_tasks
+
         cb1, cb2 = make_confirm_cb(), make_confirm_cb()
         await asyncio.gather(
             cb_admin_broadcast_confirm(cb1, state, bot, self.db),
             cb_admin_broadcast_confirm(cb2, state, bot, self.db),
         )
+        if _background_tasks:
+            await asyncio.gather(*list(_background_tasks))
         sent_to = sorted(c.kwargs["chat_id"] for c in bot.copy_message.call_args_list)
         self.assertEqual(sent_to, [1001, 1002])
         self.assertIsNone(await state.get_state())
@@ -1117,8 +1121,14 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         cb.from_user.id = 999
         cb.answer = AsyncMock()
         cb.message.edit_text = AsyncMock(return_value=status_msg)
+        from handlers.admin import _background_tasks
+
         with patch("handlers.admin.asyncio.sleep", side_effect=fake_sleep):
             await cb_admin_broadcast_confirm(cb, state, bot, self.db)
+            # Handler returned immediately after spawning background task
+            self.assertEqual(len(_background_tasks), 1)
+            await asyncio.gather(*list(_background_tasks))
+        self.assertEqual(len(_background_tasks), 0)
         final_text = status_msg.edit_text.call_args.args[0]
         self.assertIn("ارسال موفق: <b>1</b>", final_text)
         self.assertIn("ناموفق (بلاک/خطا): <b>0</b>", final_text)
@@ -1275,6 +1285,86 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(bot_mock.call_count, 0)
             self.assertIsNotNone(await self.db.get_user(admin_id))
         finally:
+            dp.sub_routers.clear()
+            admin_router._parent_router = None
+            user_router._parent_router = None
+
+    async def test_album_two_photos_creates_single_topup_with_event_isolation(self) -> None:
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock
+
+        from aiogram import Dispatcher
+        from aiogram.fsm.context import FSMContext
+        from aiogram.fsm.storage.base import StorageKey
+        from aiogram.fsm.storage.memory import SimpleEventIsolation
+        from aiogram.types import Chat, Message, PhotoSize, Update, User
+
+        from config import Settings
+        from db import SQLiteStorage
+        from handlers import admin_router, user_router
+        from states.forms import TopUpStates
+
+        uid = 2001
+        await self.db.upsert_user(uid, "album_user", "Album User")
+        storage = SQLiteStorage(self.db)
+        isolation = SimpleEventIsolation()
+        settings = Settings(
+            bot_token="1:test",
+            admin_ids=frozenset({999}),
+            database_path=self.db_path,
+            default_card_number="6037",
+            default_card_holder="Test",
+            default_support_username="@test",
+            default_min_topup=50000,
+        )
+        dp = Dispatcher(storage=storage, events_isolation=isolation)
+        dp["db"] = self.db
+        dp["settings"] = settings
+        dp.include_router(admin_router)
+        dp.include_router(user_router)
+
+        state = FSMContext(
+            storage=storage,
+            key=StorageKey(bot_id=1, chat_id=uid, user_id=uid),
+        )
+        await state.set_state(TopUpStates.waiting_receipt)
+        await state.update_data(amount=150000)
+
+        bot_mock = AsyncMock()
+        bot_mock.id = 1
+        bot_mock.send_photo = AsyncMock()
+
+        def make_photo_update(update_id: int, file_id: str) -> Update:
+            return Update(
+                update_id=update_id,
+                message=Message(
+                    message_id=update_id,
+                    date=datetime.now(timezone.utc),
+                    chat=Chat(id=uid, type="private"),
+                    from_user=User(id=uid, is_bot=False, first_name="Album"),
+                    media_group_id="album_99",
+                    photo=[
+                        PhotoSize(
+                            file_id=file_id,
+                            file_unique_id=f"uniq_{file_id}",
+                            width=800,
+                            height=600,
+                        )
+                    ],
+                ),
+            )
+
+        try:
+            await asyncio.gather(
+                dp.feed_update(bot_mock, make_photo_update(1, "photo_1")),
+                dp.feed_update(bot_mock, make_photo_update(2, "photo_2")),
+            )
+            pending = await self.db.list_pending_topups()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["amount"], 150000)
+            self.assertIsNone(await state.get_state())
+        finally:
+            await isolation.close()
             dp.sub_routers.clear()
             admin_router._parent_router = None
             user_router._parent_router = None
