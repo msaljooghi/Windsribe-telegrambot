@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import secrets
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -223,6 +225,13 @@ CREATE TABLE IF NOT EXISTS wallet_logs (
     reason      TEXT NOT NULL,
     actor_id    INTEGER,
     created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fsm_states (
+    storage_key TEXT PRIMARY KEY,
+    state       TEXT,
+    data        TEXT NOT NULL DEFAULT '{}',
+    updated_at  TEXT NOT NULL
 );
 """
 
@@ -1107,9 +1116,15 @@ class Database:
     # ---------- 2FA Requests ----------
 
     async def record_totp_delivery(
-        self, order_id: int, user_id: int, code: str
+        self,
+        order_id: int,
+        user_id: int,
+        code: str,
+        *,
+        cooldown_seconds: int = 5,
     ) -> int:
-        now = utc_now_iso()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat(timespec="seconds")
         async with self._tx_lock:
             await self.conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1121,6 +1136,37 @@ class Database:
                 if not order or int(order["user_id"]) != user_id:
                     await self.conn.execute("ROLLBACK")
                     raise TwoFARequestError("not_found", "سفارش یافت نشد.")
+
+                if cooldown_seconds > 0:
+                    async with self.conn.execute(
+                        """
+                        SELECT created_at FROM twofa_requests
+                        WHERE order_id = ? AND mode = 'totp'
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (order_id,),
+                    ) as cur:
+                        last_row = await cur.fetchone()
+                    if last_row:
+                        try:
+                            last_dt = datetime.fromisoformat(str(last_row["created_at"]))
+                            if last_dt.tzinfo is None:
+                                last_dt = last_dt.replace(tzinfo=timezone.utc)
+                            elapsed = (now_dt - last_dt).total_seconds()
+                        except ValueError:
+                            elapsed = float(cooldown_seconds)
+                        if elapsed < cooldown_seconds:
+                            wait_sec = (
+                                cooldown_seconds
+                                if elapsed < 0
+                                else max(1, int(cooldown_seconds - elapsed))
+                            )
+                            await self.conn.execute("ROLLBACK")
+                            raise TwoFARequestError(
+                                "cooldown",
+                                f"لطفاً {wait_sec} ثانیه صبر کنید و دوباره امتحان کنید.",
+                            )
 
                 max_req = int(order["max_2fa_requests"])
                 used_req = int(order["used_2fa_requests"])
@@ -1438,3 +1484,114 @@ class Database:
                 async with self.conn.execute(sql) as cur:
                     stats[key] = int((await cur.fetchone())["v"])
         return stats
+
+    # ---------- Persistent FSM Storage ----------
+
+    async def fsm_get_state(self, storage_key: str) -> str | None:
+        async with self._tx_lock:
+            async with self.conn.execute(
+                "SELECT state FROM fsm_states WHERE storage_key = ?",
+                (storage_key,),
+            ) as cur:
+                row = await cur.fetchone()
+                if not row or row["state"] is None:
+                    return None
+                return str(row["state"])
+
+    async def fsm_set_state(self, storage_key: str, state: str | None) -> None:
+        now = utc_now_iso()
+        async with self._tx_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if state is None:
+                    async with self.conn.execute(
+                        "SELECT data FROM fsm_states WHERE storage_key = ?",
+                        (storage_key,),
+                    ) as cur:
+                        row = await cur.fetchone()
+                    if row is None:
+                        await self.conn.execute("COMMIT")
+                        return
+                    if str(row["data"]) in ("", "{}"):
+                        await self.conn.execute(
+                            "DELETE FROM fsm_states WHERE storage_key = ?",
+                            (storage_key,),
+                        )
+                    else:
+                        await self.conn.execute(
+                            "UPDATE fsm_states SET state = NULL, updated_at = ? WHERE storage_key = ?",
+                            (now, storage_key),
+                        )
+                else:
+                    await self.conn.execute(
+                        """
+                        INSERT INTO fsm_states(storage_key, state, data, updated_at)
+                        VALUES (?, ?, '{}', ?)
+                        ON CONFLICT(storage_key) DO UPDATE SET
+                            state = excluded.state,
+                            updated_at = excluded.updated_at
+                        """,
+                        (storage_key, state, now),
+                    )
+                await self.conn.execute("COMMIT")
+            except Exception:
+                if self.conn.in_transaction:
+                    await self.conn.execute("ROLLBACK")
+                raise
+
+    async def fsm_get_data(self, storage_key: str) -> dict[str, Any]:
+        async with self._tx_lock:
+            async with self.conn.execute(
+                "SELECT data FROM fsm_states WHERE storage_key = ?",
+                (storage_key,),
+            ) as cur:
+                row = await cur.fetchone()
+        if not row or not row["data"]:
+            return {}
+        try:
+            loaded = json.loads(str(row["data"]))
+            return dict(loaded) if isinstance(loaded, dict) else {}
+        except Exception:
+            return {}
+
+    async def fsm_set_data(self, storage_key: str, data: Mapping[str, Any]) -> None:
+        now = utc_now_iso()
+        payload = json.dumps(dict(data), ensure_ascii=False)
+        async with self._tx_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if payload == "{}":
+                    async with self.conn.execute(
+                        "SELECT state FROM fsm_states WHERE storage_key = ?",
+                        (storage_key,),
+                    ) as cur:
+                        row = await cur.fetchone()
+                    if row is None:
+                        await self.conn.execute("COMMIT")
+                        return
+                    if row["state"] is None:
+                        await self.conn.execute(
+                            "DELETE FROM fsm_states WHERE storage_key = ?",
+                            (storage_key,),
+                        )
+                    else:
+                        await self.conn.execute(
+                            "UPDATE fsm_states SET data = '{}', updated_at = ? WHERE storage_key = ?",
+                            (now, storage_key),
+                        )
+                else:
+                    await self.conn.execute(
+                        """
+                        INSERT INTO fsm_states(storage_key, state, data, updated_at)
+                        VALUES (?, NULL, ?, ?)
+                        ON CONFLICT(storage_key) DO UPDATE SET
+                            data = excluded.data,
+                            updated_at = excluded.updated_at
+                        """,
+                        (storage_key, payload, now),
+                    )
+                await self.conn.execute("COMMIT")
+            except Exception:
+                if self.conn.in_transaction:
+                    await self.conn.execute("ROLLBACK")
+                raise

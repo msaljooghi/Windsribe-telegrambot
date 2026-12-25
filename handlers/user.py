@@ -467,18 +467,29 @@ async def cb_order_2fa(
     if totp_secret:
         key = (user["user_id"], order_id)
         now = time.monotonic()
-        last = _last_totp_request.get(key, 0.0)
-        if now - last < _TOTP_COOLDOWN_SECONDS:
-            wait_sec = int(_TOTP_COOLDOWN_SECONDS - (now - last)) + 1
+        prev = _last_totp_request.get(key)
+        if prev is not None and now - prev < _TOTP_COOLDOWN_SECONDS:
+            wait_sec = int(_TOTP_COOLDOWN_SECONDS - (now - prev)) + 1
             await callback.answer(
                 f"لطفاً {wait_sec} ثانیه صبر کنید و دوباره امتحان کنید.",
                 show_alert=True,
             )
             return
 
+        # Reserve cooldown slot synchronously before any await to stop concurrent double-clicks
+        _last_totp_request[key] = now
+
+        def _release_cooldown() -> None:
+            if _last_totp_request.get(key) == now:
+                if prev is None:
+                    _last_totp_request.pop(key, None)
+                else:
+                    _last_totp_request[key] = prev
+
         try:
             code, remaining = generate_totp_code(str(totp_secret))
         except Exception:
+            _release_cooldown()
             logger.exception("Failed to generate TOTP code for order %s", order_id)
             await callback.answer(
                 "خطا در تولید خودکار کد 2FA. لطفاً به پشتیبانی پیام دهید.",
@@ -487,12 +498,21 @@ async def cb_order_2fa(
             return
 
         try:
-            await db.record_totp_delivery(order_id, user["user_id"], code)
+            await db.record_totp_delivery(
+                order_id,
+                user["user_id"],
+                code,
+                cooldown_seconds=_TOTP_COOLDOWN_SECONDS,
+            )
         except TwoFARequestError as exc:
+            if exc.code != "cooldown":
+                _release_cooldown()
             await callback.answer(exc.message, show_alert=True)
             return
+        except Exception:
+            _release_cooldown()
+            raise
 
-        _last_totp_request[key] = now
         updated = await db.get_order_details(order_id)
         usage_line = _format_2fa_limit(
             int(updated["max_2fa_requests"]), int(updated["used_2fa_requests"])

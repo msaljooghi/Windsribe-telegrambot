@@ -5,6 +5,12 @@ import logging
 from typing import Any
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
 from aiogram.filters import BaseFilter, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -1655,6 +1661,50 @@ async def cb_admin_broadcast_cancel(
     await callback.answer("لغو شد")
 
 
+async def _copy_with_retry(
+    bot: Bot,
+    chat_id: int,
+    from_chat_id: int,
+    message_id: int,
+    *,
+    max_retries: int = 5,
+) -> bool:
+    for attempt in range(max_retries + 1):
+        try:
+            await bot.copy_message(
+                chat_id=chat_id,
+                from_chat_id=from_chat_id,
+                message_id=message_id,
+            )
+            return True
+        except TelegramRetryAfter as exc:
+            if attempt >= max_retries:
+                logger.warning(
+                    "Broadcast to %s hit RetryAfter %s times; giving up",
+                    chat_id,
+                    max_retries + 1,
+                )
+                return False
+            wait_for = max(float(exc.retry_after), 0.1) + 0.5
+            logger.info(
+                "Broadcast rate limited for user %s; sleeping %.2fs (attempt %s/%s)",
+                chat_id,
+                wait_for,
+                attempt + 1,
+                max_retries,
+            )
+            await asyncio.sleep(wait_for)
+        except (TelegramForbiddenError, TelegramBadRequest):
+            return False
+        except TelegramAPIError:
+            logger.warning("Broadcast API error for user %s", chat_id, exc_info=True)
+            return False
+        except Exception:
+            logger.exception("Unexpected broadcast error for user %s", chat_id)
+            return False
+    return False
+
+
 @router.callback_query(
     AdminBroadcastStates.confirming_send, F.data == "adm:broadcast:confirm"
 )
@@ -1688,23 +1738,27 @@ async def cb_admin_broadcast_confirm(
     sent = 0
     failed = 0
     for uid in user_ids:
-        try:
-            await bot.copy_message(
-                chat_id=uid,
-                from_chat_id=int(from_chat_id),
-                message_id=int(message_id),
-            )
+        ok = await _copy_with_retry(
+            bot,
+            chat_id=uid,
+            from_chat_id=int(from_chat_id),
+            message_id=int(message_id),
+        )
+        if ok:
             sent += 1
-        except Exception:
+        else:
             failed += 1
         await asyncio.sleep(0.05)
 
-    await status_msg.edit_text(
-        f"✅ ارسال همگانی به پایان رسید.\n"
-        f"ارسال موفق: <b>{sent}</b>\n"
-        f"ناموفق (بلاک/خطا): <b>{failed}</b>",
-        reply_markup=admin_back_kb(),
-    )
+    try:
+        await status_msg.edit_text(
+            f"✅ ارسال همگانی به پایان رسید.\n"
+            f"ارسال موفق: <b>{sent}</b>\n"
+            f"ناموفق (بلاک/خطا): <b>{failed}</b>",
+            reply_markup=admin_back_kb(),
+        )
+    except TelegramAPIError:
+        logger.warning("Failed to update final broadcast status message", exc_info=True)
 
 
 @router.callback_query(F.data.in_({"adm:broadcast:confirm", "adm:broadcast:cancel"}))

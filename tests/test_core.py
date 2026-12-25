@@ -136,16 +136,28 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         # If totp_order belongs to plan1 (max_2fa_requests=2), enforce limit
         if totp_order.max_2fa_requests == 2:
-            await self.db.record_totp_delivery(totp_order.order_id, totp_uid, "111111")
-            await self.db.record_totp_delivery(totp_order.order_id, totp_uid, "222222")
+            await self.db.record_totp_delivery(
+                totp_order.order_id, totp_uid, "111111", cooldown_seconds=0
+            )
+            await self.db.record_totp_delivery(
+                totp_order.order_id, totp_uid, "222222", cooldown_seconds=0
+            )
             with self.assertRaises(TwoFARequestError) as ctx2:
-                await self.db.record_totp_delivery(totp_order.order_id, totp_uid, "333333")
+                await self.db.record_totp_delivery(
+                    totp_order.order_id, totp_uid, "333333", cooldown_seconds=0
+                )
             self.assertEqual(ctx2.exception.code, "limit_reached")
         else:
             # plan2 has unlimited 2FA requests
-            await self.db.record_totp_delivery(totp_order.order_id, totp_uid, "111111")
-            await self.db.record_totp_delivery(totp_order.order_id, totp_uid, "222222")
-            await self.db.record_totp_delivery(totp_order.order_id, totp_uid, "333333")
+            await self.db.record_totp_delivery(
+                totp_order.order_id, totp_uid, "111111", cooldown_seconds=0
+            )
+            await self.db.record_totp_delivery(
+                totp_order.order_id, totp_uid, "222222", cooldown_seconds=0
+            )
+            await self.db.record_totp_delivery(
+                totp_order.order_id, totp_uid, "333333", cooldown_seconds=0
+            )
 
         # Manual 2FA prevents duplicate pending requests and can only be answered once
         req_id = await self.db.create_manual_2fa_request(manual_order.order_id, manual_uid)
@@ -936,6 +948,239 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 501, await self.db.create_purchase_token(501, p1)
             )
         self.assertEqual(ctx.exception.code, "plan_unavailable")
+
+    async def test_totp_concurrent_double_click_consumes_only_one_unit(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+
+        from config import Settings
+        from handlers import user as user_handlers
+
+        await self.db.upsert_user(1201, "totp_buyer", "TOTP Buyer")
+        await self.db.adjust_balance(1201, 500000, "topup", actor_id=1)
+        plan_id = await self.db.create_plan("Pro TOTP", 100000, max_2fa_requests=3)
+        await self.db.add_account(
+            "totp_acc", "pw", totp_secret="JBSWY3DPEHPK3PXP"
+        )
+        order = await self.db.purchase_plan(
+            1201, await self.db.create_purchase_token(1201, plan_id)
+        )
+
+        # 1. DB layer: 5 concurrent calls within default cooldown -> only 1 succeeds
+        db_results = await asyncio.gather(
+            *[
+                self.db.record_totp_delivery(order.order_id, 1201, "111111")
+                for _ in range(5)
+            ],
+            return_exceptions=True,
+        )
+        db_ok = [r for r in db_results if not isinstance(r, BaseException)]
+        db_err = [r for r in db_results if isinstance(r, TwoFARequestError)]
+        self.assertEqual(len(db_ok), 1)
+        self.assertEqual(len(db_err), 4)
+        self.assertTrue(all(e.code == "cooldown" for e in db_err))
+        self.assertEqual(
+            (await self.db.get_order_details(order.order_id))["used_2fa_requests"], 1
+        )
+
+        # 2. Handler layer: 2 concurrent cb_order_2fa calls -> only 1 unit deducted
+        order2 = await self.db.purchase_plan(
+            1201, await self.db.create_purchase_token(1201, plan_id)
+        )
+        user_handlers._last_totp_request.pop((1201, order2.order_id), None)
+        settings = Settings(
+            bot_token="1:test",
+            admin_ids=frozenset({1}),
+            database_path=self.db_path,
+            default_card_number="6037",
+            default_card_holder="Test",
+            default_support_username="@test",
+            default_min_topup=50000,
+        )
+
+        def make_2fa_cb() -> MagicMock:
+            cb = MagicMock()
+            cb.data = f"order:2fa:{order2.order_id}"
+            cb.from_user.id = 1201
+            cb.from_user.username = "totp_buyer"
+            cb.from_user.full_name = "TOTP Buyer"
+            cb.answer = AsyncMock()
+            cb.message.answer = AsyncMock()
+            return cb
+
+        cb1, cb2 = make_2fa_cb(), make_2fa_cb()
+        await asyncio.gather(
+            user_handlers.cb_order_2fa(cb1, MagicMock(), self.db, settings),
+            user_handlers.cb_order_2fa(cb2, MagicMock(), self.db, settings),
+        )
+        self.assertEqual(
+            (await self.db.get_order_details(order2.order_id))["used_2fa_requests"], 1
+        )
+        alerts = [
+            c.answer.call_args
+            for c in (cb1, cb2)
+            if c.answer.call_args.kwargs.get("show_alert")
+        ]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("صبر کنید", alerts[0].args[0])
+
+    async def test_sqlite_fsm_storage_survives_restart(self) -> None:
+        from aiogram.fsm.storage.base import StorageKey
+
+        from db import SQLiteStorage
+        from states.forms import TopUpStates
+
+        key_a = StorageKey(bot_id=1, chat_id=777, user_id=777, thread_id=None)
+        key_b = StorageKey(bot_id=1, chat_id=777, user_id=777, thread_id=0)
+        storage1 = SQLiteStorage(self.db)
+        await storage1.set_state(key_a, TopUpStates.waiting_receipt)
+        await storage1.set_data(
+            key_a, {"amount": 250000, "payment_msg_id": 42, "back_to_plan_id": 3}
+        )
+        await storage1.set_state(key_b, TopUpStates.choosing_amount)
+
+        # Simulate full bot restart by closing DB and reopening a new Database + SQLiteStorage
+        await self.db.close()
+        self.db = Database(self.db_path)
+        await self.db.connect()
+        storage2 = SQLiteStorage(self.db)
+
+        self.assertEqual(await storage2.get_state(key_a), TopUpStates.waiting_receipt.state)
+        self.assertEqual(
+            await storage2.get_data(key_a),
+            {"amount": 250000, "payment_msg_id": 42, "back_to_plan_id": 3},
+        )
+        # Distinct thread_id (None vs 0) must not collide
+        self.assertEqual(await storage2.get_state(key_b), TopUpStates.choosing_amount.state)
+
+        # Clearing state and data removes the row from fsm_states
+        await storage2.set_state(key_a, None)
+        await storage2.set_data(key_a, {})
+        self.assertIsNone(await storage2.get_state(key_a))
+        self.assertEqual(await storage2.get_data(key_a), {})
+
+    async def test_broadcast_retries_on_telegram_retry_after(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
+        from aiogram.fsm.context import FSMContext
+        from aiogram.fsm.storage.base import StorageKey
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.methods import CopyMessage
+
+        from handlers.admin import _copy_with_retry, cb_admin_broadcast_confirm
+        from states.forms import AdminBroadcastStates
+
+        method = CopyMessage(chat_id=1, from_chat_id=999, message_id=10)
+        bot = MagicMock()
+        bot.copy_message = AsyncMock(
+            side_effect=[
+                TelegramRetryAfter(method=method, message="Too Many Requests", retry_after=2),
+                TelegramRetryAfter(method=method, message="Too Many Requests", retry_after=1),
+                MagicMock(),
+            ]
+        )
+
+        slept: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            slept.append(seconds)
+
+        with patch("handlers.admin.asyncio.sleep", side_effect=fake_sleep):
+            ok = await _copy_with_retry(bot, chat_id=1, from_chat_id=999, message_id=10)
+        self.assertTrue(ok)
+        self.assertEqual(bot.copy_message.await_count, 3)
+        self.assertEqual(slept, [2.5, 1.5])
+
+        # TelegramForbiddenError fails immediately without retry
+        bot.copy_message = AsyncMock(
+            side_effect=TelegramForbiddenError(method=method, message="Blocked")
+        )
+        ok_blocked = await _copy_with_retry(bot, chat_id=2, from_chat_id=999, message_id=10)
+        self.assertFalse(ok_blocked)
+        self.assertEqual(bot.copy_message.await_count, 1)
+
+        # Full confirm handler counts RetryAfter-recovered message as SENT, not failed
+        await self.db.upsert_user(1301, "r1", "Retry User")
+        storage = MemoryStorage()
+        state = FSMContext(storage=storage, key=StorageKey(bot_id=1, chat_id=999, user_id=999))
+        await state.set_state(AdminBroadcastStates.confirming_send)
+        await state.update_data(broadcast_chat_id=999, broadcast_message_id=77)
+        bot.copy_message = AsyncMock(
+            side_effect=[
+                TelegramRetryAfter(method=method, message="Flood", retry_after=1),
+                MagicMock(),
+            ]
+        )
+        status_msg = MagicMock()
+        status_msg.edit_text = AsyncMock()
+        cb = MagicMock()
+        cb.from_user.id = 999
+        cb.answer = AsyncMock()
+        cb.message.edit_text = AsyncMock(return_value=status_msg)
+        with patch("handlers.admin.asyncio.sleep", side_effect=fake_sleep):
+            await cb_admin_broadcast_confirm(cb, state, bot, self.db)
+        final_text = status_msg.edit_text.call_args.args[0]
+        self.assertIn("ارسال موفق: <b>1</b>", final_text)
+        self.assertIn("ناموفق (بلاک/خطا): <b>0</b>", final_text)
+
+    async def test_global_error_handler_catches_and_sanitizes(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+
+        from aiogram.exceptions import TelegramForbiddenError
+        from aiogram.methods import SendMessage
+        from aiogram.types import ErrorEvent
+
+        from main import handle_global_error
+
+        # Callback query error -> handled, alert shown, secret NOT leaked
+        cb_update = MagicMock()
+        cb_update.update_id = 1
+        cb_update.callback_query = MagicMock()
+        cb_update.callback_query.answer = AsyncMock()
+        cb_update.message = None
+        event_cb = ErrorEvent.model_construct(
+            update=cb_update,
+            exception=RuntimeError("SECRET_PASSWORD_123"),
+        )
+        with self.assertLogs("main", level="ERROR"):
+            handled_cb = await handle_global_error(event_cb)
+        self.assertTrue(handled_cb)
+        cb_update.callback_query.answer.assert_awaited_once()
+        alert_text = cb_update.callback_query.answer.call_args.args[0]
+        self.assertNotIn("SECRET_PASSWORD_123", alert_text)
+        self.assertTrue(cb_update.callback_query.answer.call_args.kwargs.get("show_alert"))
+
+        # Message error -> handled, safe notice sent, secret NOT leaked
+        msg_update = MagicMock()
+        msg_update.update_id = 2
+        msg_update.callback_query = None
+        msg_update.message = MagicMock()
+        msg_update.message.answer = AsyncMock()
+        event_msg = ErrorEvent.model_construct(
+            update=msg_update,
+            exception=RuntimeError("TOP_SECRET_TOKEN"),
+        )
+        with self.assertLogs("main", level="ERROR"):
+            handled_msg = await handle_global_error(event_msg)
+        self.assertTrue(handled_msg)
+        msg_update.message.answer.assert_awaited_once()
+        self.assertNotIn("TOP_SECRET_TOKEN", msg_update.message.answer.call_args.args[0])
+
+        # TelegramForbiddenError -> swallowed quietly without attempting reply
+        forb_update = MagicMock()
+        forb_update.update_id = 3
+        forb_update.callback_query = None
+        forb_update.message = MagicMock()
+        forb_update.message.answer = AsyncMock()
+        forb_event = ErrorEvent.model_construct(
+            update=forb_update,
+            exception=TelegramForbiddenError(
+                method=SendMessage(chat_id=1, text="x"), message="Forbidden"
+            ),
+        )
+        handled_forb = await handle_global_error(forb_event)
+        self.assertTrue(handled_forb)
+        forb_update.message.answer.assert_not_awaited()
 
 
 if __name__ == "__main__":

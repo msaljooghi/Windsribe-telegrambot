@@ -8,6 +8,8 @@ from .database import (
     TwoFARequestError,
 )
 
+from .fsm_storage import SQLiteStorage
+
 __all__ = [
     "DEFAULT_PAYMENT_INFO_TEMPLATE",
     "DEFAULT_PLAN_DETAIL_TEMPLATE",
@@ -15,5 +17,6 @@ __all__ = [
     "Database",
     "PurchaseError",
     "PurchaseResult",
+    "SQLiteStorage",
     "TwoFARequestError",
 ]
