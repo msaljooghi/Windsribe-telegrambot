@@ -61,6 +61,8 @@ router.callback_query.filter(F.message.chat.type == "private")
 
 # Simple per-user/order anti-spam cooldown for TOTP button taps (seconds)
 _TOTP_COOLDOWN_SECONDS = 5
+# Refuse to consume quota on a code that is about to expire (seconds left)
+_MIN_TOTP_REMAINING_SECONDS = 6
 _last_totp_request: dict[tuple[int, int], float] = {}
 
 
@@ -499,12 +501,25 @@ async def cb_order_2fa(
             )
             return
 
+        before_used = int(order["used_2fa_requests"])
+        max_req = int(order["max_2fa_requests"])
+        has_remaining_quota = max_req <= 0 or before_used < max_req
+        if remaining <= _MIN_TOTP_REMAINING_SECONDS and has_remaining_quota:
+            _release_cooldown()
+            await callback.answer(
+                f"⏳ کد فعلی تا {remaining} ثانیه دیگر منقضی می‌شود و از سهمیه شما کسر نشد.\n"
+                f"لطفاً {remaining + 1} ثانیه دیگر دوباره بزنید تا کد جدید دریافت کنید.",
+                show_alert=True,
+            )
+            return
+
         try:
             await db.record_totp_delivery(
                 order_id,
                 user["user_id"],
                 code,
                 cooldown_seconds=_TOTP_COOLDOWN_SECONDS,
+                window_seconds=30,
             )
         except TwoFARequestError as exc:
             if exc.code != "cooldown":
@@ -516,12 +531,17 @@ async def cb_order_2fa(
             raise
 
         updated = await db.get_order_details(order_id)
-        usage_line = _format_2fa_limit(
-            int(updated["max_2fa_requests"]), int(updated["used_2fa_requests"])
+        after_used = int(updated["used_2fa_requests"])
+        reused = after_used == before_used
+        usage_line = _format_2fa_limit(int(updated["max_2fa_requests"]), after_used)
+        reused_note = (
+            "\n♻️ این همان کد فعال قبلی است و از سهمیه شما کسر نشد."
+            if reused
+            else ""
         )
         expire_warning = (
-            "\n⚠️ این کد تا چند ثانیه دیگر منقضی می‌شود؛ در صورت نیاز روی «دریافت کد جدید» بزنید."
-            if remaining <= 6
+            "\n⚠️ این کد تا چند ثانیه دیگر منقضی می‌شود؛ در صورت نیاز پس از اتمام زمان روی «دریافت کد جدید» بزنید."
+            if remaining <= _MIN_TOTP_REMAINING_SECONDS
             else ""
         )
         text = (
@@ -529,11 +549,14 @@ async def cb_order_2fa(
             f"کد ورود: <code>{escape(code)}</code>\n"
             f"⏳ اعتبار باقی‌مانده: <b>{remaining} ثانیه</b>\n"
             f"📊 مصرف 2FA: <b>{usage_line}</b>"
+            f"{reused_note}"
             f"{expire_warning}"
         )
         if callback.message:
             await callback.message.answer(text, reply_markup=totp_refresh_kb(order_id))
-        await callback.answer("کد 2FA تولید شد ✅")
+        await callback.answer(
+            "همان کد قبلی ارسال شد (بدون کسر سهمیه)" if reused else "کد 2FA تولید شد ✅"
+        )
         return
 
     # Manual 2FA flow -> send request to admins

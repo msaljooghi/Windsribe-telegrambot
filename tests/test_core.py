@@ -1011,11 +1011,14 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
             cb.message.answer = AsyncMock()
             return cb
 
+        from unittest.mock import patch
+
         cb1, cb2 = make_2fa_cb(), make_2fa_cb()
-        await asyncio.gather(
-            user_handlers.cb_order_2fa(cb1, MagicMock(), self.db, settings),
-            user_handlers.cb_order_2fa(cb2, MagicMock(), self.db, settings),
-        )
+        with patch("handlers.user.generate_totp_code", return_value=("123456", 20)):
+            await asyncio.gather(
+                user_handlers.cb_order_2fa(cb1, MagicMock(), self.db, settings),
+                user_handlers.cb_order_2fa(cb2, MagicMock(), self.db, settings),
+            )
         self.assertEqual(
             (await self.db.get_order_details(order2.order_id))["used_2fa_requests"], 1
         )
@@ -1026,6 +1029,91 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(alerts), 1)
         self.assertIn("صبر کنید", alerts[0].args[0])
+
+    async def test_totp_same_code_no_extra_quota_and_expiring_code_guard(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from config import Settings
+        from handlers import user as user_handlers
+
+        await self.db.upsert_user(1202, "quota_one", "Quota One")
+        await self.db.adjust_balance(1202, 500000, "topup", actor_id=1)
+        plan_id = await self.db.create_plan("One Shot", 100000, max_2fa_requests=1)
+        await self.db.add_account("totp_one", "pw", totp_secret="JBSWY3DPEHPK3PXP")
+        order = await self.db.purchase_plan(
+            1202, await self.db.create_purchase_token(1202, plan_id)
+        )
+        user_handlers._last_totp_request.pop((1202, order.order_id), None)
+
+        settings = Settings(
+            bot_token="1:test",
+            admin_ids=frozenset({1}),
+            database_path=self.db_path,
+            default_card_number="6037",
+            default_card_holder="Test",
+            default_support_username="@test",
+            default_min_topup=50000,
+        )
+
+        def make_cb() -> MagicMock:
+            cb = MagicMock()
+            cb.data = f"order:2fa:{order.order_id}"
+            cb.from_user.id = 1202
+            cb.from_user.username = "quota_one"
+            cb.from_user.full_name = "Quota One"
+            cb.answer = AsyncMock()
+            cb.message.answer = AsyncMock()
+            return cb
+
+        # 1. Code with only 2s left MUST be refused without consuming quota or trapping cooldown
+        cb_exp = make_cb()
+        with patch("handlers.user.generate_totp_code", return_value=("111111", 2)):
+            await user_handlers.cb_order_2fa(cb_exp, MagicMock(), self.db, settings)
+        self.assertTrue(cb_exp.answer.call_args.kwargs.get("show_alert"))
+        self.assertIn("کسر نشد", cb_exp.answer.call_args.args[0])
+        self.assertEqual(
+            (await self.db.get_order_details(order.order_id))["used_2fa_requests"], 0
+        )
+        self.assertNotIn((1202, order.order_id), user_handlers._last_totp_request)
+
+        # 2. Fresh code with 25s left succeeds and uses the 1 allowed unit
+        cb_ok = make_cb()
+        with patch("handlers.user.generate_totp_code", return_value=("222222", 25)):
+            await user_handlers.cb_order_2fa(cb_ok, MagicMock(), self.db, settings)
+        cb_ok.message.answer.assert_awaited_once()
+        self.assertEqual(
+            (await self.db.get_order_details(order.order_id))["used_2fa_requests"], 1
+        )
+
+        # 3. Tapping again after cooldown while SAME code is still valid (<30s) reuses it with NO extra quota
+        ten_sec_ago = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(
+            timespec="seconds"
+        )
+        await self.db.conn.execute(
+            "UPDATE twofa_requests SET created_at = ? WHERE order_id = ?",
+            (ten_sec_ago, order.order_id),
+        )
+        user_handlers._last_totp_request.pop((1202, order.order_id), None)
+
+        cb_same = make_cb()
+        with patch("handlers.user.generate_totp_code", return_value=("222222", 15)):
+            await user_handlers.cb_order_2fa(cb_same, MagicMock(), self.db, settings)
+        self.assertIn("کسر نشد", cb_same.message.answer.call_args.args[0])
+        self.assertEqual(
+            (await self.db.get_order_details(order.order_id))["used_2fa_requests"], 1
+        )
+
+        # 4. Once a NEW code appears while quota is 1/1, it is properly rejected with limit_reached
+        user_handlers._last_totp_request.pop((1202, order.order_id), None)
+        cb_new = make_cb()
+        with patch("handlers.user.generate_totp_code", return_value=("333333", 28)):
+            await user_handlers.cb_order_2fa(cb_new, MagicMock(), self.db, settings)
+        self.assertTrue(cb_new.answer.call_args.kwargs.get("show_alert"))
+        self.assertIn("سقف مجاز", cb_new.answer.call_args.args[0])
+        self.assertEqual(
+            (await self.db.get_order_details(order.order_id))["used_2fa_requests"], 1
+        )
 
     async def test_sqlite_fsm_storage_survives_restart(self) -> None:
         from aiogram.fsm.storage.base import StorageKey

@@ -1122,6 +1122,7 @@ class Database:
         code: str,
         *,
         cooldown_seconds: int = 5,
+        window_seconds: int = 30,
     ) -> int:
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat(timespec="seconds")
@@ -1137,10 +1138,12 @@ class Database:
                     await self.conn.execute("ROLLBACK")
                     raise TwoFARequestError("not_found", "سفارش یافت نشد.")
 
-                if cooldown_seconds > 0:
+                last_row = None
+                elapsed: float | None = None
+                if cooldown_seconds > 0 or window_seconds > 0:
                     async with self.conn.execute(
                         """
-                        SELECT created_at FROM twofa_requests
+                        SELECT id, code, created_at FROM twofa_requests
                         WHERE order_id = ? AND mode = 'totp'
                         ORDER BY id DESC
                         LIMIT 1
@@ -1155,18 +1158,35 @@ class Database:
                                 last_dt = last_dt.replace(tzinfo=timezone.utc)
                             elapsed = (now_dt - last_dt).total_seconds()
                         except ValueError:
-                            elapsed = float(cooldown_seconds)
-                        if elapsed < cooldown_seconds:
-                            wait_sec = (
-                                cooldown_seconds
-                                if elapsed < 0
-                                else max(1, int(cooldown_seconds - elapsed))
-                            )
-                            await self.conn.execute("ROLLBACK")
-                            raise TwoFARequestError(
-                                "cooldown",
-                                f"لطفاً {wait_sec} ثانیه صبر کنید و دوباره امتحان کنید.",
-                            )
+                            elapsed = None
+
+                if (
+                    cooldown_seconds > 0
+                    and last_row is not None
+                    and elapsed is not None
+                    and elapsed < cooldown_seconds
+                ):
+                    wait_sec = (
+                        cooldown_seconds
+                        if elapsed < 0
+                        else max(1, int(cooldown_seconds - elapsed))
+                    )
+                    await self.conn.execute("ROLLBACK")
+                    raise TwoFARequestError(
+                        "cooldown",
+                        f"لطفاً {wait_sec} ثانیه صبر کنید و دوباره امتحان کنید.",
+                    )
+
+                # Same TOTP code inside its 30s validity window does not consume quota again
+                if (
+                    window_seconds > 0
+                    and last_row is not None
+                    and elapsed is not None
+                    and 0 <= elapsed < window_seconds
+                    and str(last_row["code"]) == code
+                ):
+                    await self.conn.execute("COMMIT")
+                    return int(last_row["id"])
 
                 max_req = int(order["max_2fa_requests"])
                 used_req = int(order["used_2fa_requests"])
