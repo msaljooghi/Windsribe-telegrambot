@@ -121,6 +121,8 @@ IN_ADMIN_STATE = IsInAdminStateFilter()
 _broadcast_lock = asyncio.Lock()
 
 router = Router(name="admin")
+router.message.filter(F.chat.type == "private")
+router.callback_query.filter(F.message.chat.type == "private")
 router.message.filter(IsAdminFilter())
 router.callback_query.filter(IsAdminFilter())
 

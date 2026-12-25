@@ -56,6 +56,8 @@ from utils import (
 
 logger = logging.getLogger(__name__)
 router = Router(name="user")
+router.message.filter(F.chat.type == "private")
+router.callback_query.filter(F.message.chat.type == "private")
 
 # Simple per-user/order anti-spam cooldown for TOTP button taps (seconds)
 _TOTP_COOLDOWN_SECONDS = 5

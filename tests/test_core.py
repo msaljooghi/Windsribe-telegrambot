@@ -1182,6 +1182,103 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(handled_forb)
         forb_update.message.answer.assert_not_awaited()
 
+    async def test_private_chat_only_and_requirements_version(self) -> None:
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+
+        from aiogram import Dispatcher
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.types import CallbackQuery, Chat, Message, Update, User
+
+        from config import Settings
+        from handlers import admin_router, user_router
+
+        req_text = Path("requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("aiogram>=3.34.0,<4.0.0", req_text)
+
+        admin_id = 999
+        settings = Settings(
+            bot_token="1:test",
+            admin_ids=frozenset({admin_id}),
+            database_path=self.db_path,
+            default_card_number="6037",
+            default_card_holder="Test",
+            default_support_username="@test",
+            default_min_topup=50000,
+        )
+        dp = Dispatcher(storage=MemoryStorage())
+        dp["db"] = self.db
+        dp["settings"] = settings
+        dp.include_router(admin_router)
+        dp.include_router(user_router)
+
+        bot_mock = AsyncMock()
+        bot_mock.id = 1
+
+        try:
+            for chat_type in ("group", "supergroup", "channel"):
+                group_chat = Chat(id=-10012345, type=chat_type, title="Grp")
+                sender = User(id=admin_id, is_bot=False, first_name="Admin")
+
+                # /start and /admin messages in non-private chat must be ignored
+                for idx, txt in enumerate(("/start", "/admin"), start=1):
+                    upd = Update(
+                        update_id=idx,
+                        message=Message(
+                            message_id=idx,
+                            date=datetime.now(timezone.utc),
+                            chat=group_chat,
+                            from_user=sender,
+                            text=txt,
+                        ),
+                    )
+                    await dp.feed_update(bot_mock, upd)
+
+                # Callbacks originating from non-private chat must be ignored
+                for idx, cb_data in enumerate(("adm:menu", "cat:list", "order:2fa:1"), start=10):
+                    msg = Message(
+                        message_id=idx,
+                        date=datetime.now(timezone.utc),
+                        chat=group_chat,
+                        from_user=sender,
+                        text="btn",
+                    )
+                    upd = Update(
+                        update_id=idx,
+                        callback_query=CallbackQuery(
+                            id=f"cb-{idx}",
+                            from_user=sender,
+                            chat_instance="inst",
+                            message=msg,
+                            data=cb_data,
+                        ),
+                    )
+                    await dp.feed_update(bot_mock, upd)
+
+            # None of those non-private updates should send any bot response
+            self.assertEqual(bot_mock.call_count, 0)
+            self.assertIsNone(await self.db.get_user(admin_id))
+
+            # Private chat /start still works normally
+            priv_upd = Update(
+                update_id=99,
+                message=Message(
+                    message_id=99,
+                    date=datetime.now(timezone.utc),
+                    chat=Chat(id=admin_id, type="private"),
+                    from_user=User(id=admin_id, is_bot=False, first_name="Admin"),
+                    text="/start",
+                ),
+            )
+            await dp.feed_update(bot_mock, priv_upd)
+            self.assertGreater(bot_mock.call_count, 0)
+            self.assertIsNotNone(await self.db.get_user(admin_id))
+        finally:
+            dp.sub_routers.clear()
+            admin_router._parent_router = None
+            user_router._parent_router = None
+
 
 if __name__ == "__main__":
     unittest.main()
