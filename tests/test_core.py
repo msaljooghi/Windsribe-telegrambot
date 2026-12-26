@@ -43,19 +43,98 @@ class UtilsTests(unittest.TestCase):
     def test_parse_account_line(self) -> None:
         self.assertEqual(
             parse_account_line("user1|pa:ss|JBSWY3DPEHPK3PXP"),
-            ("user1", "pa:ss", "JBSWY3DPEHPK3PXP"),
+            ("user1", "pa:ss", "JBSWY3DPEHPK3PXP", None),
         )
-        # Legacy extra 4th column is safely ignored
         self.assertEqual(
-            parse_account_line("user2|pass2||4"),
-            ("user2", "pass2", None),
+            parse_account_line("user2|pass2||2027-01-25 18:30"),
+            ("user2", "pass2", None, "2027-01-25 18:30"),
+        )
+        self.assertEqual(
+            parse_account_line("user4|pass4|JBSWY3DPEHPK3PXP|1405/11/05"),
+            ("user4", "pass4", "JBSWY3DPEHPK3PXP", "1405/11/05"),
         )
         self.assertEqual(
             parse_account_line("user3:pass3"),
-            ("user3", "pass3", None),
+            ("user3", "pass3", None, None),
         )
         self.assertIsNone(parse_account_line("   # comment"))
         self.assertIsNone(parse_account_line("invalid_no_sep"))
+
+    def test_expiry_parsing_and_prorated_pricing(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from utils import (
+            TEHRAN_TZ,
+            compute_prorated_price,
+            gregorian_to_jalali,
+            jalali_to_gregorian,
+            parse_expiry_input,
+        )
+
+        # Known date conversion: 1405/10/06 == 2026-12-27
+        self.assertEqual(jalali_to_gregorian(1405, 10, 6), (2026, 12, 27))
+        self.assertEqual(gregorian_to_jalali(2026, 12, 27), (1405, 10, 6))
+
+        fixed_now = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
+
+        # Relative days (including Persian digits)
+        rel_iso = parse_expiry_input("۲۰ روز", now_dt=fixed_now)
+        self.assertEqual(
+            rel_iso, (fixed_now + timedelta(days=20)).isoformat(timespec="seconds")
+        )
+        self.assertIsNone(parse_expiry_input("0", now_dt=fixed_now))
+
+        # Jalali & Gregorian dates
+        j_iso = parse_expiry_input("۱۴۰۵/۱۱/۰۵", now_dt=fixed_now)
+        self.assertIsNotNone(j_iso)
+        j_local = datetime.fromisoformat(j_iso).astimezone(TEHRAN_TZ)
+        self.assertEqual(
+            gregorian_to_jalali(j_local.year, j_local.month, j_local.day), (1405, 11, 5)
+        )
+        self.assertEqual((j_local.hour, j_local.minute), (23, 59))
+        self.assertIsNone(parse_expiry_input("1405/07/31", now_dt=fixed_now))
+        self.assertIsNone(parse_expiry_input("2027-02-30", now_dt=fixed_now))
+
+        g_iso = parse_expiry_input("2027-01-25 18:30", now_dt=fixed_now)
+        g_local = datetime.fromisoformat(g_iso).astimezone(TEHRAN_TZ)
+        self.assertEqual(
+            (g_local.year, g_local.month, g_local.day, g_local.hour, g_local.minute),
+            (2027, 1, 25, 18, 30),
+        )
+
+        # Prorated pricing rounded DOWN to nearest 1,000 Toman
+        exp_17 = (fixed_now + timedelta(days=17) - timedelta(seconds=5)).isoformat(
+            timespec="seconds"
+        )
+        # 190,000 * 17 / 30 = 107,666.6 -> 107,000
+        self.assertEqual(
+            compute_prorated_price(190000, 30, exp_17, now_dt=fixed_now),
+            (107000, 17),
+        )
+        exp_20 = (fixed_now + timedelta(days=20) - timedelta(seconds=3)).isoformat(
+            timespec="seconds"
+        )
+        self.assertEqual(
+            compute_prorated_price(150000, 30, exp_20, now_dt=fixed_now),
+            (100000, 20),
+        )
+        # Account with MORE remaining days than plan duration charges full plan price
+        exp_45 = (fixed_now + timedelta(days=45)).isoformat(timespec="seconds")
+        self.assertEqual(
+            compute_prorated_price(150500, 30, exp_45, now_dt=fixed_now),
+            (150500, 45),
+        )
+        # Unset expiry -> full price, None remaining days
+        self.assertEqual(
+            compute_prorated_price(150000, 30, None, now_dt=fixed_now),
+            (150000, None),
+        )
+        # Expired -> (0, 0)
+        exp_past = (fixed_now - timedelta(hours=1)).isoformat(timespec="seconds")
+        self.assertEqual(
+            compute_prorated_price(150000, 30, exp_past, now_dt=fixed_now),
+            (0, 0),
+        )
 
 
 class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
@@ -1589,6 +1668,128 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[2].kwargs["scope"].chat_id, 111)
         self.assertEqual([c.command for c in calls[2].args[0]], ["start", "admin"])
         self.assertEqual(calls[3].kwargs["scope"].chat_id, 222)
+
+    async def test_live_prorated_purchase_expiry_exclusion_and_price_guard(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock
+
+        from handlers.user import cb_cat_view, cb_plan_view
+
+        now_utc = datetime.now(timezone.utc)
+        expired_iso = (now_utc - timedelta(days=2)).isoformat(timespec="seconds")
+        exp_17_iso = (now_utc + timedelta(days=17) - timedelta(seconds=10)).isoformat(
+            timespec="seconds"
+        )
+        exp_25_iso = (now_utc + timedelta(days=25) - timedelta(seconds=10)).isoformat(
+            timespec="seconds"
+        )
+
+        await self.db.upsert_user(3001, "prorated", "Prorated User")
+        # Wallet has exact prorated price (107,000), LESS than full 190,000 price!
+        await self.db.adjust_balance(3001, 107000, "topup", actor_id=1)
+
+        cat_id = await self.db.create_category("ویندسکرایب ۱ ماهه")
+        plan_id = await self.db.create_plan(
+            "تک کاربر", 190000, duration_days=30, category_id=cat_id
+        )
+
+        # Expired account must be ignored by stock checks and counted in expired_accounts
+        await self.db.add_account("old_expired", "pw", expires_at=expired_iso)
+        self.assertEqual(await self.db.count_active_accounts(), 0)
+        self.assertIsNone(await self.db.get_next_available_account())
+        stats = await self.db.get_stats()
+        self.assertEqual(stats["active_accounts"], 0)
+        self.assertEqual(stats["expired_accounts"], 1)
+
+        # Add valid account with 17 days left -> 190,000 * 17 / 30 = 107,666 -> 107,000
+        acc1_id = await self.db.add_account("acc_17d", "pw1", expires_at=exp_17_iso)
+        self.assertEqual(await self.db.count_active_accounts(), 1)
+
+        # Category price table shows FULL period price (190,000 تومان), NOT prorated price
+        cat_cb = MagicMock()
+        cat_cb.data = f"cat:view:{cat_id}"
+        cat_cb.from_user.id = 3001
+        cat_cb.from_user.username = "prorated"
+        cat_cb.from_user.full_name = "Prorated User"
+        cat_cb.answer = AsyncMock()
+        cat_cb.message.edit_text = AsyncMock()
+        await cb_cat_view(cat_cb, self.db)
+        cat_markup = cat_cb.message.edit_text.call_args.kwargs["reply_markup"]
+        self.assertEqual(cat_markup.inline_keyboard[1][0].text, "190,000 تومان")
+        self.assertNotIn("17 روز", cat_cb.message.edit_text.call_args.args[0])
+
+        # Plan detail shows 107,000, considers user able to afford it, and binds quoted_price=107000
+        view_cb = MagicMock()
+        view_cb.data = f"plan:view:{plan_id}"
+        view_cb.from_user.id = 3001
+        view_cb.from_user.username = "prorated"
+        view_cb.from_user.full_name = "Prorated User"
+        view_cb.answer = AsyncMock()
+        view_cb.message.edit_text = AsyncMock()
+        await cb_plan_view(view_cb, self.db)
+        view_text = view_cb.message.edit_text.call_args.args[0]
+        view_markup = view_cb.message.edit_text.call_args.kwargs["reply_markup"]
+        self.assertIn("107,000 تومان", view_text)
+        self.assertIn("17 روز", view_text)
+        self.assertIn("190,000 تومان", view_text)
+        buy_token = view_markup.inline_keyboard[0][0].callback_data.split(":", 2)[2]
+
+        # If admin changes expiry BEFORE user confirms -> price_changed error prevents unexpected charge
+        await self.db.update_account_expiry(acc1_id, exp_25_iso)
+        with self.assertRaises(PurchaseError) as ctx_price:
+            await self.db.purchase_plan(3001, buy_token)
+        self.assertEqual(ctx_price.exception.code, "price_changed")
+        self.assertEqual((await self.db.get_user(3001))["balance"], 107000)
+
+        # Revert to 17 days and purchase succeeds at exact 107,000 Toman
+        await self.db.update_account_expiry(acc1_id, exp_17_iso)
+        res = await self.db.purchase_plan(3001, buy_token)
+        self.assertEqual(res.price_paid, 107000)
+        self.assertEqual(res.remaining_days, 17)
+        self.assertEqual(res.duration_days, 30)
+        self.assertEqual(res.new_balance, 0)
+        self.assertEqual(res.username, "acc_17d")
+
+        # When account has MORE remaining days than plan duration (e.g. 369 vs 30),
+        # hide the "اعتبار باقی‌مانده اکانت" line from both detail & delivery messages
+        from handlers.user import cb_plan_buy
+
+        exp_369_iso = (now_utc + timedelta(days=369) - timedelta(seconds=10)).isoformat(
+            timespec="seconds"
+        )
+        await self.db.update_account_expiry(acc1_id, exp_369_iso)
+        await self.db.adjust_balance(3001, 190000, "topup2", actor_id=1)
+
+        view_cb2 = MagicMock()
+        view_cb2.data = f"plan:view:{plan_id}"
+        view_cb2.from_user.id = 3001
+        view_cb2.from_user.username = "prorated"
+        view_cb2.from_user.full_name = "Prorated User"
+        view_cb2.answer = AsyncMock()
+        view_cb2.message.edit_text = AsyncMock()
+        await cb_plan_view(view_cb2, self.db)
+        view_text2 = view_cb2.message.edit_text.call_args.args[0]
+        self.assertNotIn("اعتبار باقی‌مانده اکانت", view_text2)
+        self.assertNotIn("369", view_text2)
+        self.assertIn("190,000 تومان", view_text2)
+
+        buy_cb_data2 = (
+            view_cb2.message.edit_text.call_args.kwargs["reply_markup"]
+            .inline_keyboard[0][0]
+            .callback_data
+        )
+        buy_cb2 = MagicMock()
+        buy_cb2.data = buy_cb_data2
+        buy_cb2.from_user.id = 3001
+        buy_cb2.from_user.username = "prorated"
+        buy_cb2.from_user.full_name = "Prorated User"
+        buy_cb2.answer = AsyncMock()
+        buy_cb2.message.edit_text = AsyncMock()
+        buy_cb2.message.answer = AsyncMock()
+        await cb_plan_buy(buy_cb2, self.db)
+        delivered_text2 = buy_cb2.message.answer.call_args.args[0]
+        self.assertNotIn("اعتبار باقی‌مانده اکانت", delivered_text2)
+        self.assertNotIn("369", delivered_text2)
 
 
 if __name__ == "__main__":

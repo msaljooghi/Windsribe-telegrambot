@@ -35,6 +35,7 @@ class AdminAddAccountStates(StatesGroup):
     waiting_username = State()
     waiting_password = State()
     waiting_totp = State()
+    waiting_expiry = State()
 
 
 class AdminBulkImportStates(StatesGroup):
@@ -43,6 +44,10 @@ class AdminBulkImportStates(StatesGroup):
 
 class AdminEditAccountTotpStates(StatesGroup):
     waiting_secret = State()
+
+
+class AdminEditAccountExpiryStates(StatesGroup):
+    waiting_expiry = State()
 
 
 class AdminTwoFAReplyStates(StatesGroup):

@@ -54,6 +54,7 @@ from keyboards.user_kb import (
 )
 from states.forms import TopUpStates
 from utils import (
+    compute_prorated_price,
     escape,
     format_toman,
     generate_totp_code,
@@ -402,15 +403,20 @@ async def cb_plan_view(callback: CallbackQuery, db: Database) -> None:
         await callback.answer("این پلن در دسترس نیست.", show_alert=True)
         return
 
-    price = int(plan["price"])
+    full_price = int(plan["price"])
+    duration_days = int(plan["duration_days"])
     balance = int(user["balance"])
-    in_stock = (await db.count_active_accounts()) > 0
+    next_acc = await db.get_next_available_account()
+    in_stock = next_acc is not None
     if not in_stock:
         await callback.answer(
             "😔 این محصول در حال حاضر ناموجود است. لطفاً بعداً دوباره بررسی کنید.",
             show_alert=True,
         )
         return
+    price, remaining_days = compute_prorated_price(
+        full_price, duration_days, next_acc.get("expires_at")
+    )
     can_afford = balance >= price
 
     title_plain = (
@@ -428,6 +434,16 @@ async def cb_plan_view(callback: CallbackQuery, db: Database) -> None:
         if can_afford
         else f"⚠️ برای خرید این پلن به <b>{format_toman(price - balance)}</b> شارژ بیشتر نیاز دارید."
     )
+    if remaining_days is not None and remaining_days < duration_days:
+        if price < full_price:
+            expiry_note = (
+                f"\n⏳ محاسبه لحظه‌ای برای <b>{remaining_days} روز</b> باقی‌مانده "
+                f"(قیمت کامل {duration_days} روز: {format_toman(full_price)})"
+            )
+        else:
+            expiry_note = f"\n⏳ اعتبار باقی‌مانده اکانت: <b>{remaining_days} روز</b>"
+    else:
+        expiry_note = ""
 
     plan_template = await db.get_setting(
         "plan_detail_template", DEFAULT_PLAN_DETAIL_TEMPLATE
@@ -441,16 +457,29 @@ async def cb_plan_view(callback: CallbackQuery, db: Database) -> None:
             "description": escape(description_raw),
             "description_block": description_block,
             "price": f"<b>{format_toman(price)}</b>",
-            "duration_days": f"<b>{plan['duration_days']}</b>",
+            "full_price": f"<b>{format_toman(full_price)}</b>",
+            "remaining_days": str(remaining_days) if remaining_days is not None else "نامشخص",
+            "expiry_note": expiry_note,
+            "duration_days": f"<b>{duration_days}</b>",
             "twofa_limit": f"<b>{_format_2fa_limit(int(plan['max_2fa_requests']))}</b>",
             "stock_status": f"<b>{stock_text}</b>",
             "balance": f"<b>{format_toman(balance)}</b>",
             "afford_note": afford_note,
         },
     )
+    # Preserve expiry/proration visibility for existing customized templates without {expiry_note}
+    if (
+        expiry_note
+        and "{expiry_note}" not in plan_template
+        and "{remaining_days}" not in plan_template
+    ):
+        text = f"{text}\n{expiry_note.lstrip()}"
+
     purchase_token: str | None = None
     if in_stock and can_afford:
-        purchase_token = await db.create_purchase_token(user["user_id"], plan_id)
+        purchase_token = await db.create_purchase_token(
+            user["user_id"], plan_id, quoted_price=price
+        )
 
     if callback.message:
         await callback.message.edit_text(
@@ -492,11 +521,24 @@ async def cb_plan_buy(callback: CallbackQuery, db: Database) -> None:
         if result.has_totp
         else "هنگام ورود اگر ویندسکرایب کد 2FA خواست، دکمه زیر را بزنید تا ادمین کد را بلافاصله برای شما ارسال کند."
     )
+    show_remaining = (
+        result.remaining_days is not None
+        and (
+            result.duration_days is None
+            or result.remaining_days < result.duration_days
+        )
+    )
+    expiry_line = (
+        f"⏳ اعتبار باقی‌مانده اکانت: <b>{result.remaining_days} روز</b>\n"
+        if show_remaining
+        else ""
+    )
     text = (
         f"🎉 <b>خرید شما با موفقیت انجام شد!</b>\n\n"
         f"🧾 شماره سفارش: <code>#{result.order_id}</code>\n"
         f"📦 پلن: <b>{escape(result.plan_name)}</b>\n"
         f"💵 مبلغ کسر شده: <b>{format_toman(result.price_paid)}</b>\n"
+        f"{expiry_line}"
         f"💰 موجودی باقی‌مانده: <b>{format_toman(result.new_balance)}</b>\n\n"
         f"━━━━━━━━━━━━━━\n"
         f"👤 نام کاربری: <code>{escape(result.username)}</code>\n"

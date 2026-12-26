@@ -53,6 +53,7 @@ from states.forms import (
     AdminAddPlanStates,
     AdminBroadcastStates,
     AdminBulkImportStates,
+    AdminEditAccountExpiryStates,
     AdminEditAccountTotpStates,
     AdminEditCategoryStates,
     AdminEditPlanStates,
@@ -63,10 +64,13 @@ from states.forms import (
 )
 from utils import (
     escape,
+    format_expiry_summary,
     format_toman,
+    get_remaining_days,
     normalize_digits,
     normalize_totp_secret,
     parse_account_line,
+    parse_expiry_input,
     parse_positive_int,
     parse_signed_int,
     user_display_html,
@@ -167,6 +171,9 @@ _TEMPLATE_HELP: dict[str, str] = {
         "• <code>{description}</code> — توضیحات\n"
         "• <code>{description_block}</code> — توضیحات (در صورت وجود)\n"
         "• <code>{price}</code> — قیمت\n"
+        "• <code>{full_price}</code> — قیمت کامل دوره\n"
+        "• <code>{remaining_days}</code> — روزهای باقی‌مانده اکانت\n"
+        "• <code>{expiry_note}</code> — توضیح قیمت لحظه‌ای و روزهای باقی‌مانده\n"
         "• <code>{duration_days}</code> — مدت اعتبار (روز)\n"
         "• <code>{twofa_limit}</code> — سقف کد 2FA\n"
         "• <code>{stock_status}</code> — وضعیت موجودی\n"
@@ -251,13 +258,18 @@ async def cb_admin_menu(callback: CallbackQuery, state: FSMContext, db: Database
 async def cb_admin_stats(callback: CallbackQuery, db: Database) -> None:
     stats = await db.get_stats()
     plans = await db.list_plans(active_only=False)
+    expired_line = (
+        f" (منقضی‌شده: <b>{stats['expired_accounts']}</b>)"
+        if stats.get("expired_accounts", 0) > 0
+        else ""
+    )
     lines = [
         "📊 <b>آمار و گزارش کامل فروشگاه</b>\n",
         f"👥 تعداد کل کاربران: <b>{stats['users_count']}</b>",
         f"💰 مجموع موجودی کیف پول‌ها: <b>{format_toman(stats['total_balance'])}</b>",
         f"📦 تعداد کل سفارش‌ها: <b>{stats['orders_count']}</b>",
         f"💵 مجموع فروش: <b>{format_toman(stats['total_revenue'])}</b>",
-        f"🔑 اکانت‌های فعال در انبار مشترک: <b>{stats['active_accounts']}</b> از {stats['total_accounts']} (بدون محدودیت فروش)",
+        f"🔑 اکانت‌های فعال در انبار مشترک: <b>{stats['active_accounts']}</b> از {stats['total_accounts']}{expired_line} (بدون محدودیت فروش)",
         f"💳 شارژهای در انتظار بررسی: <b>{stats['pending_topups']}</b>",
         f"🔐 درخواست‌های 2FA در انتظار: <b>{stats['pending_2fa']}</b>",
     ]
@@ -890,25 +902,37 @@ async def msg_acc_password(message: Message, state: FSMContext) -> None:
     )
 
 
+_EXPIRY_PROMPT_HELP = (
+    "مثال‌های مجاز (ارقام فارسی هم پشتیبانی می‌شود):\n"
+    "• تعداد روز باقی‌مانده: <code>20</code> یا <code>20 روز</code>\n"
+    "• تاریخ شمسی: <code>1405/11/05</code> یا <code>1405/11/05 18:30</code>\n"
+    "• تاریخ میلادی: <code>2027-01-25</code> یا <code>2027-01-25 18:30</code>"
+)
+
+
 async def _finalize_add_account(
     target: Message | CallbackQuery,
     state: FSMContext,
     db: Database,
-    totp_secret: str | None,
+    expires_at: str | None,
 ) -> None:
     data = await state.get_data()
+    totp_secret = data.get("totp_secret")
     acc_id = await db.add_account(
         username=data["username"],
         password=data["password"],
         totp_secret=totp_secret,
+        expires_at=expires_at,
     )
     await state.clear()
     mode = "خودکار (TOTP) ⚡" if totp_secret else "دستی توسط ادمین 👤"
+    expiry_text = format_expiry_summary(expires_at)
     text = (
         f"✅ اکانت <b>#{acc_id}</b> با موفقیت به انبار مشترک اضافه شد!\n\n"
         f"👤 یوزرنیم: <code>{escape(data['username'])}</code>\n"
         f"♾ ظرفیت فروش: <b>نامحدود</b> (مشترک برای همه پلن‌ها)\n"
-        f"🔐 نحوه 2FA: <b>{mode}</b>"
+        f"🔐 نحوه 2FA: <b>{mode}</b>\n"
+        f"📅 انقضای پلن پرو: <b>{expiry_text}</b>"
     )
     kb = admin_back_kb("adm:accounts", "🔑 بازگشت به اکانت‌ها")
     if isinstance(target, CallbackQuery) and target.message:
@@ -918,15 +942,31 @@ async def _finalize_add_account(
         await target.answer(text, reply_markup=kb)
 
 
-@router.callback_query(AdminAddAccountStates.waiting_totp, F.data == "adm:acc:skip_totp")
-async def cb_acc_skip_totp(
-    callback: CallbackQuery, state: FSMContext, db: Database
+async def _prompt_account_expiry(
+    target: Message | CallbackQuery, state: FSMContext
 ) -> None:
-    await _finalize_add_account(callback, state, db, None)
+    await state.set_state(AdminAddAccountStates.waiting_expiry)
+    text = (
+        "📅 <b>زمان انقضای پلن پروی این اکانت را وارد کنید:</b>\n\n"
+        f"{_EXPIRY_PROMPT_HELP}\n\n"
+        "اگر نمی‌خواهید قیمت لحظه‌ای بر اساس انقضا محاسبه شود، دکمه «رد کردن» را بزنید:"
+    )
+    kb = skip_or_cancel_kb("adm:acc:skip_expiry", "adm:accounts")
+    if isinstance(target, CallbackQuery) and target.message:
+        await target.message.edit_text(text, reply_markup=kb)
+        await target.answer()
+    elif isinstance(target, Message):
+        await target.answer(text, reply_markup=kb)
+
+
+@router.callback_query(AdminAddAccountStates.waiting_totp, F.data == "adm:acc:skip_totp")
+async def cb_acc_skip_totp(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.update_data(totp_secret=None)
+    await _prompt_account_expiry(callback, state)
 
 
 @router.message(AdminAddAccountStates.waiting_totp, F.text, NOT_CMD_OR_MENU)
-async def msg_acc_totp(message: Message, state: FSMContext, db: Database) -> None:
+async def msg_acc_totp(message: Message, state: FSMContext) -> None:
     normalized = normalize_totp_secret(message.text or "")
     if not normalized:
         await message.answer(
@@ -935,7 +975,34 @@ async def msg_acc_totp(message: Message, state: FSMContext, db: Database) -> Non
             reply_markup=skip_or_cancel_kb("adm:acc:skip_totp", "adm:accounts"),
         )
         return
-    await _finalize_add_account(message, state, db, normalized)
+    await state.update_data(totp_secret=normalized)
+    await _prompt_account_expiry(message, state)
+
+
+@router.callback_query(AdminAddAccountStates.waiting_expiry, F.data == "adm:acc:skip_expiry")
+async def cb_acc_skip_expiry(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    await _finalize_add_account(callback, state, db, None)
+
+
+@router.message(AdminAddAccountStates.waiting_expiry, F.text, NOT_CMD_OR_MENU)
+async def msg_acc_expiry(message: Message, state: FSMContext, db: Database) -> None:
+    expires_at = parse_expiry_input(message.text or "")
+    if not expires_at:
+        await message.answer(
+            f"⚠️ فرمت تاریخ/مدت انقضا نامعتبر است.\n\n{_EXPIRY_PROMPT_HELP}",
+            reply_markup=skip_or_cancel_kb("adm:acc:skip_expiry", "adm:accounts"),
+        )
+        return
+    rem = get_remaining_days(expires_at)
+    if rem is None or rem <= 0:
+        await message.answer(
+            "⚠️ تاریخ انقضا باید در آینده باشد. لطفاً زمان معتبری وارد کنید یا رد کردن را بزنید:",
+            reply_markup=skip_or_cancel_kb("adm:acc:skip_expiry", "adm:accounts"),
+        )
+        return
+    await _finalize_add_account(message, state, db, expires_at)
 
 
 # ---------- Bulk Account Import ----------
@@ -950,7 +1017,10 @@ async def cb_admin_acc_bulk(callback: CallbackQuery, state: FSMContext) -> None:
             "لیست اکانت‌ها را در هر خط به یکی از فرمت‌های زیر ارسال کنید:\n\n"
             "<code>user|pass</code>\n"
             "<code>user|pass|TOTP_SECRET</code>\n"
-            "(فرمت <code>user:pass</code> هم پشتیبانی می‌شود؛ استفاده از <code>|</code> برای رمزهای دارای <code>:</code> پیشنهاد می‌شود.)",
+            "<code>user|pass|TOTP_SECRET|EXPIRES_AT</code>\n"
+            "<code>user|pass||EXPIRES_AT</code>\n"
+            "مثال انقضا: <code>20</code> (روز) یا <code>1405/11/05</code> یا <code>2027-01-25</code>\n"
+            "(فرمت <code>user:pass</code> هم پشتیبانی می‌شود؛ استفاده از <code>|</code> برای رمزها و ساعت‌های دارای <code>:</code> پیشنهاد می‌شود.)",
             reply_markup=cancel_inline_kb("adm:accounts"),
         )
     await callback.answer()
@@ -968,17 +1038,28 @@ async def msg_bulk_lines(message: Message, state: FSMContext, db: Database) -> N
         if parsed is None:
             errors.append(f"خط {idx}: فرمت نامعتبر")
             continue
-        username, password, raw_totp = parsed
+        username, password, raw_totp, raw_expiry = parsed
         normalized_totp: str | None = None
         if raw_totp:
             normalized_totp = normalize_totp_secret(raw_totp)
             if not normalized_totp:
                 errors.append(f"خط {idx} ({escape(username)}): کلید TOTP نامعتبر")
                 continue
+        expires_at: str | None = None
+        if raw_expiry:
+            expires_at = parse_expiry_input(raw_expiry)
+            if not expires_at:
+                errors.append(f"خط {idx} ({escape(username)}): تاریخ انقضا نامعتبر")
+                continue
+            rem = get_remaining_days(expires_at)
+            if rem is None or rem <= 0:
+                errors.append(f"خط {idx} ({escape(username)}): تاریخ انقضا در گذشته است")
+                continue
         await db.add_account(
             username=username,
             password=password,
             totp_secret=normalized_totp,
+            expires_at=expires_at,
         )
         added += 1
 
@@ -1034,7 +1115,8 @@ async def _render_account_detail(
         f"👤 یوزرنیم: <code>{escape(acc['username'])}</code>\n"
         f"🔑 پسورد: <code>{escape(acc['password'])}</code>\n"
         f"📊 تعداد دفعات فروش: <b>{acc['used_count']} بار</b> (ظرفیت نامحدود ♾)\n"
-        f"🔐 نحوه 2FA: <b>{totp_status}</b>"
+        f"🔐 نحوه 2FA: <b>{totp_status}</b>\n"
+        f"📅 انقضای پلن پرو: <b>{format_expiry_summary(acc.get('expires_at'))}</b>"
     )
     kb = admin_account_detail_kb(account_id, bool(acc["is_active"]))
     if isinstance(target, CallbackQuery):
@@ -1113,6 +1195,66 @@ async def msg_admin_acc_totp(message: Message, state: FSMContext, db: Database) 
     await db.update_account_totp(acc_id, normalized)
     await state.clear()
     await message.answer("✅ کلید TOTP با موفقیت به‌روزرسانی شد.")
+    await _render_account_detail(message, acc_id, db, edit=False)
+
+
+@router.callback_query(F.data.startswith("adm:acc:expiry:"))
+async def cb_admin_acc_expiry(callback: CallbackQuery, state: FSMContext) -> None:
+    acc_id = int(callback.data.split(":")[3])
+    await state.update_data(account_id=acc_id)
+    await state.set_state(AdminEditAccountExpiryStates.waiting_expiry)
+    if callback.message:
+        await callback.message.edit_text(
+            f"📅 زمان انقضای جدید پلن پرو برای اکانت <code>#{acc_id}</code> را ارسال کنید:\n\n"
+            f"{_EXPIRY_PROMPT_HELP}\n\n"
+            "برای حذف تاریخ انقضا (محاسبه با قیمت کامل)، دکمه «رد کردن» را بزنید:",
+            reply_markup=skip_or_cancel_kb("adm:acc:clear_expiry", f"adm:acc:view:{acc_id}"),
+        )
+    await callback.answer()
+
+
+@router.callback_query(
+    AdminEditAccountExpiryStates.waiting_expiry, F.data == "adm:acc:clear_expiry"
+)
+async def cb_admin_acc_clear_expiry(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    data = await state.get_data()
+    acc_id = int(data["account_id"])
+    await db.update_account_expiry(acc_id, None)
+    await state.clear()
+    await _render_account_detail(callback, acc_id, db, edit=True)
+
+
+@router.message(AdminEditAccountExpiryStates.waiting_expiry, F.text, NOT_CMD_OR_MENU)
+async def msg_admin_acc_expiry(
+    message: Message, state: FSMContext, db: Database
+) -> None:
+    expires_at = parse_expiry_input(message.text or "")
+    if not expires_at:
+        await message.answer(
+            f"⚠️ فرمت تاریخ/مدت انقضا نامعتبر است.\n\n{_EXPIRY_PROMPT_HELP}",
+            reply_markup=skip_or_cancel_kb(
+                "adm:acc:clear_expiry",
+                f"adm:acc:view:{(await state.get_data())['account_id']}",
+            ),
+        )
+        return
+    rem = get_remaining_days(expires_at)
+    if rem is None or rem <= 0:
+        await message.answer(
+            "⚠️ تاریخ انقضا باید در آینده باشد.",
+            reply_markup=skip_or_cancel_kb(
+                "adm:acc:clear_expiry",
+                f"adm:acc:view:{(await state.get_data())['account_id']}",
+            ),
+        )
+        return
+    data = await state.get_data()
+    acc_id = int(data["account_id"])
+    await db.update_account_expiry(acc_id, expires_at)
+    await state.clear()
+    await message.answer("✅ تاریخ انقضا با موفقیت به‌روزرسانی شد.")
     await _render_account_detail(message, acc_id, db, edit=False)
 
 

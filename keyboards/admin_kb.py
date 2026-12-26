@@ -4,7 +4,7 @@ from typing import Any
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from utils import format_toman
+from utils import format_expiry_short, format_toman
 
 
 def style_badge(style: str | None) -> str:
@@ -233,7 +233,8 @@ def admin_accounts_list_kb(
     for a in accounts:
         state = "🟢" if a["is_active"] else "🔴"
         totp = "⚡TOTP" if a.get("totp_secret") else "👤دستی"
-        text = f"{state} #{a['id']} {a['username']} (فروش: {a['used_count']}) {totp}"
+        exp_badge = format_expiry_short(a.get("expires_at"))
+        text = f"{state} #{a['id']} {a['username']} (فروش: {a['used_count']}){exp_badge} {totp}"
         rows.append(
             [InlineKeyboardButton(text=text, callback_data=f"adm:acc:view:{a['id']}")]
         )
@@ -266,6 +267,12 @@ def admin_account_detail_kb(account_id: int, is_active: bool) -> InlineKeyboardM
                 InlineKeyboardButton(
                     text="🔐 ثبت/تغییر کلید TOTP",
                     callback_data=f"adm:acc:totp:{account_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📅 ثبت/تغییر تاریخ انقضا",
+                    callback_data=f"adm:acc:expiry:{account_id}",
                 )
             ],
             [

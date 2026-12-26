@@ -11,6 +11,8 @@ from typing import Any
 
 import aiosqlite
 
+from utils import compute_prorated_price
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -51,6 +53,9 @@ class PurchaseResult:
     has_totp: bool
     max_2fa_requests: int
     created_at: str
+    remaining_days: int | None = None
+    full_price: int | None = None
+    duration_days: int | None = None
 
 
 DEFAULT_WELCOME_MESSAGE = (
@@ -83,7 +88,7 @@ DEFAULT_PAYMENT_INFO_TEMPLATE = (
 
 DEFAULT_PLAN_DETAIL_TEMPLATE = (
     "📦 {title}{description_block}\n\n"
-    "💵 قیمت: {price}\n"
+    "💵 قیمت: {price}{expiry_note}\n"
     "📅 مدت اعتبار: {duration_days} روز\n"
     "🔐 سقف دریافت کد 2FA: {twofa_limit}\n"
     "📊 وضعیت موجودی: {stock_status}\n"
@@ -148,6 +153,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     username      TEXT NOT NULL,
     password      TEXT NOT NULL,
     totp_secret   TEXT,
+    expires_at    TEXT,
     used_count    INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
     notes         TEXT NOT NULL DEFAULT '',
     is_active     INTEGER NOT NULL DEFAULT 1,
@@ -174,13 +180,14 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS purchase_tokens (
-    token       TEXT PRIMARY KEY,
-    user_id     INTEGER NOT NULL REFERENCES users(user_id),
-    plan_id     INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
-    used_at     TEXT,
-    order_id    INTEGER REFERENCES orders(id) ON DELETE SET NULL,
-    expires_at  TEXT NOT NULL,
-    created_at  TEXT NOT NULL
+    token         TEXT PRIMARY KEY,
+    user_id       INTEGER NOT NULL REFERENCES users(user_id),
+    plan_id       INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    quoted_price  INTEGER,
+    used_at       TEXT,
+    order_id      INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+    expires_at    TEXT NOT NULL,
+    created_at    TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_purchase_tokens_user
@@ -256,6 +263,7 @@ class Database:
         await self._migrate_accounts_table()
         await self._migrate_categories_and_plans()
         await self._migrate_orders_purchase_token()
+        await self._migrate_expiry_and_quoted_price()
 
         defaults = dict(DEFAULT_SETTINGS_MAP)
         if default_settings:
@@ -384,6 +392,20 @@ class Database:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_purchase_token "
             "ON orders(purchase_token)"
         )
+
+    async def _migrate_expiry_and_quoted_price(self) -> None:
+        """Add accounts.expires_at and purchase_tokens.quoted_price columns if missing."""
+        async with self.conn.execute("PRAGMA table_info(accounts)") as cur:
+            acc_cols = {str(row["name"]) for row in await cur.fetchall()}
+        if "expires_at" not in acc_cols:
+            await self.conn.execute("ALTER TABLE accounts ADD COLUMN expires_at TEXT")
+
+        async with self.conn.execute("PRAGMA table_info(purchase_tokens)") as cur:
+            tok_cols = {str(row["name"]) for row in await cur.fetchall()}
+        if "quoted_price" not in tok_cols:
+            await self.conn.execute(
+                "ALTER TABLE purchase_tokens ADD COLUMN quoted_price INTEGER"
+            )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -758,11 +780,31 @@ class Database:
     # ---------- Accounts (Global Unlimited Pool) ----------
 
     async def count_active_accounts(self) -> int:
+        now = utc_now_iso()
         async with self._tx_lock:
             async with self.conn.execute(
-                "SELECT COUNT(*) AS cnt FROM accounts WHERE is_active = 1"
+                """
+                SELECT COUNT(*) AS cnt FROM accounts
+                WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ?)
+                """,
+                (now,),
             ) as cur:
                 return int((await cur.fetchone())["cnt"])
+
+    async def get_next_available_account(self) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        async with self._tx_lock:
+            async with self.conn.execute(
+                """
+                SELECT * FROM accounts
+                WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ?)
+                ORDER BY used_count ASC, id ASC
+                LIMIT 1
+                """,
+                (now,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def add_account(
         self,
@@ -770,17 +812,19 @@ class Database:
         password: str,
         totp_secret: str | None = None,
         notes: str = "",
+        expires_at: str | None = None,
     ) -> int:
         async with self._tx_lock:
             cur = await self.conn.execute(
                 """
-                INSERT INTO accounts(username, password, totp_secret, used_count, notes, is_active, created_at)
-                VALUES (?, ?, ?, 0, ?, 1, ?)
+                INSERT INTO accounts(username, password, totp_secret, expires_at, used_count, notes, is_active, created_at)
+                VALUES (?, ?, ?, ?, 0, ?, 1, ?)
                 """,
                 (
                     username.strip(),
                     password.strip(),
                     totp_secret.strip() if totp_secret else None,
+                    expires_at.strip() if expires_at else None,
                     notes.strip(),
                     utc_now_iso(),
                 ),
@@ -840,6 +884,16 @@ class Database:
             )
             return cur.rowcount > 0
 
+    async def update_account_expiry(
+        self, account_id: int, expires_at: str | None
+    ) -> bool:
+        async with self._tx_lock:
+            cur = await self.conn.execute(
+                "UPDATE accounts SET expires_at = ? WHERE id = ?",
+                (expires_at.strip() if expires_at else None, account_id),
+            )
+            return cur.rowcount > 0
+
     async def delete_account(self, account_id: int) -> tuple[bool, str]:
         async with self._tx_lock:
             await self.conn.execute("BEGIN IMMEDIATE")
@@ -863,9 +917,14 @@ class Database:
     # ---------- Orders & Purchases ----------
 
     async def create_purchase_token(
-        self, user_id: int, plan_id: int, ttl_seconds: int = 900
+        self,
+        user_id: int,
+        plan_id: int,
+        ttl_seconds: int = 900,
+        *,
+        quoted_price: int | None = None,
     ) -> str:
-        """Issue a one-time cryptographic token bound to a user and plan."""
+        """Issue a one-time cryptographic token bound to a user, plan, and optional quoted price."""
         now = utc_now_iso()
         expires_at = utc_after_iso(ttl_seconds)
         prune_before = utc_after_iso(-86400)
@@ -879,10 +938,12 @@ class Database:
                 )
                 await self.conn.execute(
                     """
-                    INSERT INTO purchase_tokens(token, user_id, plan_id, used_at, order_id, expires_at, created_at)
-                    VALUES (?, ?, ?, NULL, NULL, ?, ?)
+                    INSERT INTO purchase_tokens(
+                        token, user_id, plan_id, quoted_price, used_at, order_id, expires_at, created_at
+                    )
+                    VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)
                     """,
-                    (token, user_id, plan_id, expires_at, now),
+                    (token, user_id, plan_id, quoted_price, expires_at, now),
                 )
                 await self.conn.execute("COMMIT")
             except Exception:
@@ -905,12 +966,16 @@ class Database:
                 "شناسه تایید خرید نامعتبر است. لطفاً دوباره محصول را انتخاب کنید.",
             )
 
-        now = utc_now_iso()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat(timespec="seconds")
         async with self._tx_lock:
             await self.conn.execute("BEGIN IMMEDIATE")
             try:
                 async with self.conn.execute(
-                    "SELECT token, user_id, plan_id, used_at, expires_at FROM purchase_tokens WHERE token = ?",
+                    """
+                    SELECT token, user_id, plan_id, quoted_price, used_at, expires_at
+                    FROM purchase_tokens WHERE token = ?
+                    """,
                     (token,),
                 ) as cur:
                     token_row = await cur.fetchone()
@@ -971,7 +1036,7 @@ class Database:
 
                 async with self.conn.execute(
                     """
-                    SELECT p.id, p.name, p.price, p.max_2fa_requests, p.is_active,
+                    SELECT p.id, p.name, p.price, p.duration_days, p.max_2fa_requests, p.is_active,
                            c.name AS category_name,
                            c.is_active AS category_is_active
                     FROM plans p
@@ -989,30 +1054,15 @@ class Database:
                     await self.conn.execute("ROLLBACK")
                     raise PurchaseError("plan_unavailable", "این پلن در حال حاضر فعال نیست.")
 
-                display_name = (
-                    f"{plan_row['category_name']} — {plan_row['name']}"
-                    if plan_row["category_name"]
-                    else str(plan_row["name"])
-                )
-
-                price = int(plan_row["price"])
-                balance = int(user_row["balance"])
-                if balance < price:
-                    await self.conn.execute("ROLLBACK")
-                    shortfall = price - balance
-                    raise PurchaseError(
-                        "insufficient_balance",
-                        f"موجودی کیف پول شما کافی نیست. مبلغ کسری: {shortfall:,} تومان",
-                    )
-
                 async with self.conn.execute(
                     """
-                    SELECT id, username, password, totp_secret
+                    SELECT id, username, password, totp_secret, expires_at
                     FROM accounts
-                    WHERE is_active = 1
+                    WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ?)
                     ORDER BY used_count ASC, id ASC
                     LIMIT 1
-                    """
+                    """,
+                    (now,),
                 ) as cur:
                     acc_row = await cur.fetchone()
                 if not acc_row:
@@ -1020,6 +1070,37 @@ class Database:
                     raise PurchaseError(
                         "out_of_stock",
                         "متأسفانه در حال حاضر هیچ اکانت فعالی در انبار وجود ندارد.",
+                    )
+
+                display_name = (
+                    f"{plan_row['category_name']} — {plan_row['name']}"
+                    if plan_row["category_name"]
+                    else str(plan_row["name"])
+                )
+
+                full_price = int(plan_row["price"])
+                price, remaining_days = compute_prorated_price(
+                    full_price,
+                    int(plan_row["duration_days"]),
+                    acc_row["expires_at"],
+                    now_dt=now_dt,
+                )
+                quoted_price = token_row["quoted_price"]
+                if quoted_price is not None and price != int(quoted_price):
+                    await self.conn.execute("ROLLBACK")
+                    raise PurchaseError(
+                        "price_changed",
+                        f"قیمت لحظه‌ای به‌روزرسانی شده است (قیمت جدید: {price:,} تومان). "
+                        "لطفاً دوباره محصول را باز کرده و تایید کنید.",
+                    )
+
+                balance = int(user_row["balance"])
+                if balance < price:
+                    await self.conn.execute("ROLLBACK")
+                    shortfall = price - balance
+                    raise PurchaseError(
+                        "insufficient_balance",
+                        f"موجودی کیف پول شما کافی نیست. مبلغ کسری: {shortfall:,} تومان",
                     )
 
                 new_balance = balance - price
@@ -1072,6 +1153,9 @@ class Database:
                     has_totp=bool(acc_row["totp_secret"]),
                     max_2fa_requests=int(plan_row["max_2fa_requests"]),
                     created_at=now,
+                    remaining_days=remaining_days,
+                    full_price=full_price,
+                    duration_days=int(plan_row["duration_days"]),
                 )
             except PurchaseError:
                 raise
@@ -1488,20 +1572,34 @@ class Database:
     # ---------- Statistics ----------
 
     async def get_stats(self) -> dict[str, Any]:
+        now = utc_now_iso()
         stats: dict[str, Any] = {}
-        queries = {
-            "users_count": "SELECT COUNT(*) AS v FROM users",
-            "total_balance": "SELECT COALESCE(SUM(balance), 0) AS v FROM users",
-            "orders_count": "SELECT COUNT(*) AS v FROM orders",
-            "total_revenue": "SELECT COALESCE(SUM(price_paid), 0) AS v FROM orders",
-            "pending_topups": "SELECT COUNT(*) AS v FROM topups WHERE status = 'pending'",
-            "pending_2fa": "SELECT COUNT(*) AS v FROM twofa_requests WHERE status = 'pending' AND mode = 'manual'",
-            "active_accounts": "SELECT COUNT(*) AS v FROM accounts WHERE is_active = 1",
-            "total_accounts": "SELECT COUNT(*) AS v FROM accounts",
-        }
+        queries: list[tuple[str, str, tuple[Any, ...]]] = [
+            ("users_count", "SELECT COUNT(*) AS v FROM users", ()),
+            ("total_balance", "SELECT COALESCE(SUM(balance), 0) AS v FROM users", ()),
+            ("orders_count", "SELECT COUNT(*) AS v FROM orders", ()),
+            ("total_revenue", "SELECT COALESCE(SUM(price_paid), 0) AS v FROM orders", ()),
+            ("pending_topups", "SELECT COUNT(*) AS v FROM topups WHERE status = 'pending'", ()),
+            (
+                "pending_2fa",
+                "SELECT COUNT(*) AS v FROM twofa_requests WHERE status = 'pending' AND mode = 'manual'",
+                (),
+            ),
+            (
+                "active_accounts",
+                "SELECT COUNT(*) AS v FROM accounts WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ?)",
+                (now,),
+            ),
+            (
+                "expired_accounts",
+                "SELECT COUNT(*) AS v FROM accounts WHERE is_active = 1 AND expires_at IS NOT NULL AND expires_at <= ?",
+                (now,),
+            ),
+            ("total_accounts", "SELECT COUNT(*) AS v FROM accounts", ()),
+        ]
         async with self._tx_lock:
-            for key, sql in queries.items():
-                async with self.conn.execute(sql) as cur:
+            for key, sql, params in queries:
+                async with self.conn.execute(sql, params) as cur:
                     stats[key] = int((await cur.fetchone())["v"])
         return stats
 
