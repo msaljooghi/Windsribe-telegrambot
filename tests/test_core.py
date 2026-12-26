@@ -1549,6 +1549,47 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
             admin_router._parent_router = None
             user_router._parent_router = None
 
+    async def test_configure_bot_commands_hides_admin_from_regular_users(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from aiogram.exceptions import TelegramBadRequest
+        from aiogram.methods import SetMyCommands
+        from aiogram.types import (
+            BotCommandScopeAllPrivateChats,
+            BotCommandScopeChat,
+            BotCommandScopeDefault,
+        )
+
+        from main import configure_bot_commands
+
+        bot = AsyncMock()
+        bot.set_my_commands = AsyncMock(
+            side_effect=[
+                None,  # default
+                None,  # all private chats
+                None,  # admin 111
+                TelegramBadRequest(
+                    method=SetMyCommands(commands=[]), message="chat not found"
+                ),  # admin 222 hasn't started bot yet
+            ]
+        )
+
+        await configure_bot_commands(bot, frozenset({111, 222}))
+        calls = bot.set_my_commands.call_args_list
+        self.assertEqual(len(calls), 4)
+
+        # Default and all-private scopes contain ONLY /start
+        self.assertIsInstance(calls[0].kwargs["scope"], BotCommandScopeDefault)
+        self.assertEqual([c.command for c in calls[0].args[0]], ["start"])
+        self.assertIsInstance(calls[1].kwargs["scope"], BotCommandScopeAllPrivateChats)
+        self.assertEqual([c.command for c in calls[1].args[0]], ["start"])
+
+        # Admin scopes contain /start and /admin; API error for 222 does not abort startup
+        self.assertIsInstance(calls[2].kwargs["scope"], BotCommandScopeChat)
+        self.assertEqual(calls[2].kwargs["scope"].chat_id, 111)
+        self.assertEqual([c.command for c in calls[2].args[0]], ["start", "admin"])
+        self.assertEqual(calls[3].kwargs["scope"].chat_id, 222)
+
 
 if __name__ == "__main__":
     unittest.main()

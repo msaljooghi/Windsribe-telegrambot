@@ -8,7 +8,13 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.fsm.storage.memory import SimpleEventIsolation
-from aiogram.types import BotCommand, ErrorEvent
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+    ErrorEvent,
+)
 
 from config import load_settings
 from db import Database, SQLiteStorage
@@ -51,6 +57,31 @@ async def handle_global_error(event: ErrorEvent) -> bool:
     return True
 
 
+async def configure_bot_commands(bot: Bot, admin_ids: frozenset[int]) -> None:
+    """Expose only /start to regular users and /admin exclusively to admins."""
+    user_commands = [
+        BotCommand(command="start", description="شروع و منوی اصلی"),
+    ]
+    admin_commands = [
+        BotCommand(command="start", description="شروع و منوی اصلی"),
+        BotCommand(command="admin", description="پنل مدیریت"),
+    ]
+
+    await bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
+    await bot.set_my_commands(user_commands, scope=BotCommandScopeAllPrivateChats())
+
+    for admin_id in sorted(admin_ids):
+        try:
+            await bot.set_my_commands(
+                admin_commands, scope=BotCommandScopeChat(chat_id=admin_id)
+            )
+        except TelegramAPIError:
+            logger.warning(
+                "Could not set admin commands for chat_id=%s (admin may not have started the bot yet)",
+                admin_id,
+            )
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -90,12 +121,7 @@ async def main() -> None:
     dp.include_router(admin_router)
     dp.include_router(user_router)
 
-    await bot.set_my_commands(
-        [
-            BotCommand(command="start", description="شروع و منوی اصلی"),
-            BotCommand(command="admin", description="پنل مدیریت (مخصوص ادمین)"),
-        ]
-    )
+    await configure_bot_commands(bot, settings.admin_ids)
 
     logger.info("Starting Windscribe Shop Bot...")
     try:
