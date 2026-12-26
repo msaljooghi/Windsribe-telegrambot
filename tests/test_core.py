@@ -1125,7 +1125,8 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
             (await self.db.get_order_details(order.order_id))["used_2fa_requests"], 1
         )
 
-        # 3. Tapping again after cooldown while SAME code is still valid (<30s) reuses it with NO extra quota
+        # 3. Tapping again after cooldown while SAME code is still valid (<30s) and quota is exhausted (1/1)
+        # MUST NOT re-deliver the old code or show the old reused note, and MUST show limit alert
         ten_sec_ago = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(
             timespec="seconds"
         )
@@ -1135,13 +1136,65 @@ class DatabaseWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         user_handlers._last_totp_request.pop((1202, order.order_id), None)
 
-        cb_same = make_cb()
-        with patch("handlers.user.generate_totp_code", return_value=("222222", 15)):
-            await user_handlers.cb_order_2fa(cb_same, MagicMock(), self.db, settings)
-        self.assertIn("کسر نشد", cb_same.message.answer.call_args.args[0])
+        cb_same_exhausted = make_cb()
+        with patch("handlers.user.generate_totp_code", return_value=("222222", 19)):
+            await user_handlers.cb_order_2fa(
+                cb_same_exhausted, MagicMock(), self.db, settings
+            )
+        cb_same_exhausted.message.answer.assert_not_awaited()
+        self.assertTrue(cb_same_exhausted.answer.call_args.kwargs.get("show_alert"))
+        self.assertIn("سقف مجاز", cb_same_exhausted.answer.call_args.args[0])
         self.assertEqual(
             (await self.db.get_order_details(order.order_id))["used_2fa_requests"], 1
         )
+
+        # 3b. With remaining quota (max=2), tapping again during the active code's window
+        # MUST NOT re-deliver the old code — instead it starts the countdown timer until the next code!
+        plan_two = await self.db.create_plan("Two Shots", 100000, max_2fa_requests=2)
+        order_two = await self.db.purchase_plan(
+            1202, await self.db.create_purchase_token(1202, plan_two)
+        )
+        user_handlers._last_totp_request.pop((1202, order_two.order_id), None)
+
+        def make_two_cb() -> MagicMock:
+            cb = MagicMock()
+            cb.data = f"order:2fa:{order_two.order_id}"
+            cb.from_user.id = 1202
+            cb.from_user.username = "quota_one"
+            cb.from_user.full_name = "Quota One"
+            cb.answer = AsyncMock()
+            cd_m = MagicMock()
+            cd_m.edit_text = AsyncMock()
+            cb.message.answer = AsyncMock(return_value=cd_m)
+            return cb
+
+        cb_first = make_two_cb()
+        with patch("handlers.user.generate_totp_code", return_value=("444444", 26)):
+            await user_handlers.cb_order_2fa(cb_first, MagicMock(), self.db, settings)
+        self.assertEqual(
+            (await self.db.get_order_details(order_two.order_id))["used_2fa_requests"], 1
+        )
+
+        await self.db.conn.execute(
+            "UPDATE twofa_requests SET created_at = ? WHERE order_id = ?",
+            (ten_sec_ago, order_two.order_id),
+        )
+        user_handlers._last_totp_request.pop((1202, order_two.order_id), None)
+
+        cb_during_active = make_two_cb()
+        with patch("handlers.user.generate_totp_code", return_value=("444444", 19)):
+            await user_handlers.cb_order_2fa(
+                cb_during_active, MagicMock(), self.db, settings
+            )
+        sent_text = cb_during_active.message.answer.call_args.args[0]
+        self.assertNotIn("444444", sent_text)
+        self.assertNotIn("این همان کد فعال قبلی است", sent_text)
+        self.assertIn("هنوز فعال است", sent_text)
+        self.assertIn("19 ثانیه", sent_text)
+        self.assertEqual(
+            (await self.db.get_order_details(order_two.order_id))["used_2fa_requests"], 1
+        )
+        await user_handlers.cancel_user_background_tasks()
 
         # 4. Once a NEW code appears while quota is 1/1, it is properly rejected with limit_reached
         user_handlers._last_totp_request.pop((1202, order.order_id), None)

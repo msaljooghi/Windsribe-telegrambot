@@ -85,7 +85,15 @@ async def cancel_user_background_tasks() -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def _format_countdown_text(order_id: int, seconds_left: int) -> str:
+def _format_countdown_text(
+    order_id: int, seconds_left: int, *, reason: str = "expiring"
+) -> str:
+    if reason == "active":
+        return (
+            f"⏳ <b>کد 2FA قبلی سفارش #{order_id} هنوز فعال است</b>\n\n"
+            f"از سهمیه شما کسر نشد.\n"
+            f"⏱ زمان باقی‌مانده تا آماده شدن کد جدید: <b>{seconds_left} ثانیه</b>"
+        )
     return (
         f"⏳ <b>کد 2FA فعلی سفارش #{order_id} در حال انقضا است</b>\n\n"
         f"برای جلوگیری از سوختن سهمیه، از سهمیه شما کسر نشد.\n"
@@ -99,6 +107,8 @@ async def _run_totp_countdown(
     countdown_msg: Message,
     end_at: float,
     initial_seconds: int,
+    *,
+    reason: str = "expiring",
 ) -> None:
     last_shown: int = initial_seconds
     try:
@@ -114,7 +124,7 @@ async def _run_totp_countdown(
             if seconds_left != last_shown:
                 try:
                     await countdown_msg.edit_text(
-                        _format_countdown_text(order_id, seconds_left)
+                        _format_countdown_text(order_id, seconds_left, reason=reason)
                     )
                     last_shown = seconds_left
                 except TelegramRetryAfter as exc:
@@ -149,6 +159,62 @@ async def _run_totp_countdown(
     finally:
         if _active_countdowns.get(key) == end_at:
             _active_countdowns.pop(key, None)
+
+
+async def _start_totp_countdown(
+    callback: CallbackQuery,
+    key: tuple[int, int],
+    order_id: int,
+    remaining: int,
+    *,
+    reason: str = "expiring",
+) -> None:
+    active_end = _active_countdowns.get(key)
+    now_after = time.monotonic()
+    if active_end is not None and now_after < active_end:
+        left = max(1, math.ceil(active_end - now_after))
+        await callback.answer(
+            f"⏳ شمارش معکوس فعال است؛ لطفاً {left} ثانیه دیگر صبر کنید (از سهمیه شما کسر نشد).",
+            show_alert=True,
+        )
+        return
+
+    end_at = now_after + remaining + 0.2
+    _active_countdowns[key] = end_at
+    countdown_msg: Message | None = None
+    if callback.message:
+        try:
+            countdown_msg = await callback.message.answer(
+                _format_countdown_text(order_id, remaining, reason=reason)
+            )
+        except Exception:
+            _active_countdowns.pop(key, None)
+            logger.warning(
+                "Failed to send 2FA countdown message for order %s",
+                order_id,
+                exc_info=True,
+            )
+
+    if countdown_msg is not None:
+        task = asyncio.create_task(
+            _run_totp_countdown(
+                key, order_id, countdown_msg, end_at, remaining, reason=reason
+            )
+        )
+        _user_background_tasks.add(task)
+        task.add_done_callback(_user_background_tasks.discard)
+    else:
+        _active_countdowns.pop(key, None)
+
+    alert_lead = (
+        f"⏳ کد قبلی هنوز فعال است و تا {remaining} ثانیه دیگر اعتبار دارد (از سهمیه شما کسر نشد)."
+        if reason == "active"
+        else f"⏳ کد فعلی تا {remaining} ثانیه دیگر منقضی می‌شود و از سهمیه شما کسر نشد."
+    )
+    await callback.answer(
+        f"{alert_lead}\nلطفاً تا پایان شمارش معکوس صبر کنید تا کد جدید آماده شود.",
+        show_alert=True,
+    )
 
 
 def _format_2fa_limit(max_req: int, used_req: int | None = None) -> str:
@@ -591,47 +657,8 @@ async def cb_order_2fa(
         has_remaining_quota = max_req <= 0 or before_used < max_req
         if remaining <= _MIN_TOTP_REMAINING_SECONDS and has_remaining_quota:
             _release_cooldown()
-            active_end = _active_countdowns.get(key)
-            now_after = time.monotonic()
-            if active_end is not None and now_after < active_end:
-                left = max(1, math.ceil(active_end - now_after))
-                await callback.answer(
-                    f"⏳ شمارش معکوس فعال است؛ لطفاً {left} ثانیه دیگر صبر کنید (از سهمیه شما کسر نشد).",
-                    show_alert=True,
-                )
-                return
-
-            end_at = now_after + remaining + 0.2
-            _active_countdowns[key] = end_at
-            countdown_msg: Message | None = None
-            if callback.message:
-                try:
-                    countdown_msg = await callback.message.answer(
-                        _format_countdown_text(order_id, remaining)
-                    )
-                except Exception:
-                    _active_countdowns.pop(key, None)
-                    logger.warning(
-                        "Failed to send 2FA countdown message for order %s",
-                        order_id,
-                        exc_info=True,
-                    )
-
-            if countdown_msg is not None:
-                task = asyncio.create_task(
-                    _run_totp_countdown(
-                        key, order_id, countdown_msg, end_at, remaining
-                    )
-                )
-                _user_background_tasks.add(task)
-                task.add_done_callback(_user_background_tasks.discard)
-            else:
-                _active_countdowns.pop(key, None)
-
-            await callback.answer(
-                f"⏳ کد فعلی تا {remaining} ثانیه دیگر منقضی می‌شود و از سهمیه شما کسر نشد.\n"
-                "لطفاً تا پایان شمارش معکوس صبر کنید تا کد جدید آماده شود.",
-                show_alert=True,
+            await _start_totp_countdown(
+                callback, key, order_id, remaining, reason="expiring"
             )
             return
 
@@ -655,30 +682,30 @@ async def cb_order_2fa(
         updated = await db.get_order_details(order_id)
         after_used = int(updated["used_2fa_requests"])
         reused = after_used == before_used
+        if reused:
+            _release_cooldown()
+            if max_req <= 0 or after_used < max_req:
+                await _start_totp_countdown(
+                    callback, key, order_id, remaining, reason="active"
+                )
+            else:
+                await callback.answer(
+                    f"سقف مجاز دریافت کد 2FA برای این سفارش ({max_req} بار) به پایان رسیده است.\n"
+                    f"کد قبلی شما همچنان تا {remaining} ثانیه دیگر معتبر است.",
+                    show_alert=True,
+                )
+            return
+
         usage_line = _format_2fa_limit(int(updated["max_2fa_requests"]), after_used)
-        reused_note = (
-            "\n♻️ این همان کد فعال قبلی است و از سهمیه شما کسر نشد."
-            if reused
-            else ""
-        )
-        expire_warning = (
-            "\n⚠️ این کد تا چند ثانیه دیگر منقضی می‌شود؛ در صورت نیاز پس از اتمام زمان روی «دریافت کد جدید» بزنید."
-            if remaining <= _MIN_TOTP_REMAINING_SECONDS
-            else ""
-        )
         text = (
             f"🔐 <b>کد 2FA سفارش #{order_id}</b>\n\n"
             f"کد ورود: <code>{escape(code)}</code>\n"
             f"⏳ اعتبار باقی‌مانده: <b>{remaining} ثانیه</b>\n"
             f"📊 مصرف 2FA: <b>{usage_line}</b>"
-            f"{reused_note}"
-            f"{expire_warning}"
         )
         if callback.message:
             await callback.message.answer(text, reply_markup=totp_refresh_kb(order_id))
-        await callback.answer(
-            "همان کد قبلی ارسال شد (بدون کسر سهمیه)" if reused else "کد 2FA تولید شد ✅"
-        )
+        await callback.answer("کد 2FA تولید شد ✅")
         return
 
     # Manual 2FA flow -> send request to admins
